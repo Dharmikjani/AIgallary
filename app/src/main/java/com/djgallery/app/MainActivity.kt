@@ -1,0 +1,647 @@
+package com.djgallery.app
+
+import android.Manifest
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Collections
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.withTimeoutOrNull
+import com.djgallery.app.data.local.MediaEntity
+import com.djgallery.app.ui.GalleryViewModel
+import com.djgallery.app.ui.components.SimilarWrongFacesDialog
+import com.djgallery.app.ui.screens.AlbumDetailScreen
+import com.djgallery.app.ui.screens.AlbumsScreen
+import com.djgallery.app.ui.screens.CopyToAlbumDialog
+import com.djgallery.app.ui.screens.PeopleScreen
+import com.djgallery.app.ui.screens.PermissionGateScreen
+import com.djgallery.app.ui.screens.PersonDetailScreen
+import com.djgallery.app.ui.screens.PhotoEditorScreen
+import com.djgallery.app.ui.screens.PicturesScreen
+import com.djgallery.app.ui.screens.SearchScreen
+import com.djgallery.app.ui.screens.SettingsBottomSheet
+import com.djgallery.app.ui.screens.SmartCleanupScreen
+import com.djgallery.app.ui.screens.ViewerScreen
+import com.djgallery.app.ui.theme.DJGalleryTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val viewModel: GalleryViewModel = viewModel()
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+            DJGalleryTheme(themeMode = settings.themeMode) {
+                DJGalleryAppRoot(viewModel = viewModel)
+            }
+        }
+    }
+}
+
+private enum class MainTab(val label: String) {
+    PICTURES("Pictures"),
+    ALBUMS("Albums"),
+    PEOPLE("People")
+}
+
+private sealed interface AppOverlayRoute {
+    data class Album(val title: String, val kind: AlbumKind) : AppOverlayRoute
+    data class Person(val personId: Long) : AppOverlayRoute
+    data class Viewer(val mediaList: List<MediaEntity>, val initialId: Long) : AppOverlayRoute
+    data class Editor(val media: MediaEntity) : AppOverlayRoute
+    data object Search : AppOverlayRoute
+    data object Cleanup : AppOverlayRoute
+}
+
+private sealed interface AlbumKind {
+    data class Bucket(val bucketId: Long) : AlbumKind
+    data object Favorites : AlbumKind
+    data object Videos : AlbumKind
+    data object Trash : AlbumKind
+}
+
+@Composable
+private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
+    val context = LocalContext.current
+    var permissionState by remember { mutableStateOf(checkMediaAccess(context)) }
+    var activeTab by remember { mutableStateOf(MainTab.PICTURES) }
+    var backStack by remember { mutableStateOf<List<AppOverlayRoute>>(emptyList()) }
+    var showSettings by remember { mutableStateOf(false) }
+    var pendingCopyItems by remember { mutableStateOf<List<MediaEntity>?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val pendingUndo by viewModel.pendingRejectionUndo.collectAsStateWithLifecycle()
+    val similarPrompt by viewModel.similarWrongFacesPrompt.collectAsStateWithLifecycle()
+
+    LaunchedEffect(statusBanner) {
+        val msg = statusBanner
+        if (msg != null) {
+            val canUndo = pendingUndo != null && msg.startsWith("Removed")
+            val result = if (canUndo) {
+                withTimeoutOrNull(5000L) {
+                    snackbarHostState.showSnackbar(
+                        message = msg,
+                        actionLabel = "UNDO",
+                        duration = SnackbarDuration.Indefinite
+                    )
+                }.also {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                }
+            } else {
+                snackbarHostState.showSnackbar(
+                    message = msg,
+                    duration = SnackbarDuration.Short
+                )
+            }
+            viewModel.clearStatusBanner()
+            if (result == SnackbarResult.ActionPerformed && canUndo) {
+                viewModel.undoLastRejection()
+            } else if (canUndo) {
+                viewModel.clearRejectionUndo()
+            }
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        permissionState = checkMediaAccess(context)
+        if (permissionState != MediaAccessState.DENIED) {
+            viewModel.onMediaPermissionGranted()
+        }
+    }
+
+    val intentSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.clearMediaSelection()
+            viewModel.syncNow()
+        } else {
+            // Re-sync so nothing ever stays out of sync if user canceled OS dialog
+            viewModel.syncNow()
+        }
+    }
+
+    fun launchPendingIntent(pendingIntent: PendingIntent) {
+        intentSenderLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+    }
+
+    LaunchedEffect(permissionState) {
+        if (permissionState != MediaAccessState.DENIED) {
+            viewModel.onMediaPermissionGranted()
+        }
+    }
+
+    if (permissionState == MediaAccessState.DENIED) {
+        PermissionGateScreen(
+            onGrantPermission = {
+                permissionLauncher.launch(requiredMediaPermissions())
+            }
+        )
+        return
+    }
+
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val allMedia by viewModel.allMedia.collectAsStateWithLifecycle()
+    val timelineMedia by viewModel.timelineMedia.collectAsStateWithLifecycle()
+    val clutterCount by viewModel.clutterCount.collectAsStateWithLifecycle()
+    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    val videos by viewModel.videos.collectAsStateWithLifecycle()
+    val trashed by viewModel.trashed.collectAsStateWithLifecycle()
+    val albums by viewModel.albums.collectAsStateWithLifecycle()
+    val people by viewModel.people.collectAsStateWithLifecycle()
+    val singlePhotoPeople by viewModel.singlePhotoPeople.collectAsStateWithLifecycle()
+    val allPersons by viewModel.allPersonsForPicker.collectAsStateWithLifecycle()
+    val peopleSearch by viewModel.peopleSearch.collectAsStateWithLifecycle()
+    val indexProgress by viewModel.indexProgress.collectAsStateWithLifecycle()
+    val totalFaceCount by viewModel.totalFaceCount.collectAsStateWithLifecycle()
+    val indexWorkState by viewModel.indexWorkState.collectAsStateWithLifecycle()
+    val scanStatusMessage by viewModel.scanStatusMessage.collectAsStateWithLifecycle()
+    val scanMetrics by viewModel.scanMetrics.collectAsStateWithLifecycle()
+    val isIndexingRunning by viewModel.isIndexingRunning.collectAsStateWithLifecycle()
+    val isReclustering by viewModel.isReclustering.collectAsStateWithLifecycle()
+    val selectedMediaIds by viewModel.selectedMediaIds.collectAsStateWithLifecycle()
+    val duplicateGroups by viewModel.duplicateGroups.collectAsStateWithLifecycle()
+    val cleanupScanning by viewModel.cleanupScanning.collectAsStateWithLifecycle()
+    val cleanupProgress by viewModel.cleanupProgress.collectAsStateWithLifecycle()
+
+    val currentOverlay = backStack.lastOrNull()
+    BackHandler(enabled = currentOverlay != null || selectedMediaIds.isNotEmpty()) {
+        when {
+            selectedMediaIds.isNotEmpty() -> viewModel.clearMediaSelection()
+            currentOverlay != null -> backStack = backStack.dropLast(1)
+        }
+    }
+
+    fun shareItems(items: List<MediaEntity>) {
+        if (items.isEmpty()) return
+        val intent = viewModel.buildShareIntent(items)
+        context.startActivity(android.content.Intent.createChooser(intent, "Share via"))
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            if (currentOverlay == null) {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    NavigationBarItem(
+                        selected = activeTab == MainTab.PICTURES,
+                        onClick = {
+                            viewModel.clearMediaSelection()
+                            activeTab = MainTab.PICTURES
+                        },
+                        icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = "Pictures") },
+                        label = { Text("Pictures") }
+                    )
+                    NavigationBarItem(
+                        selected = activeTab == MainTab.ALBUMS,
+                        onClick = {
+                            viewModel.clearMediaSelection()
+                            activeTab = MainTab.ALBUMS
+                        },
+                        icon = { Icon(Icons.Filled.Collections, contentDescription = "Albums") },
+                        label = { Text("Albums") }
+                    )
+                    NavigationBarItem(
+                        selected = activeTab == MainTab.PEOPLE,
+                        onClick = {
+                            viewModel.clearMediaSelection()
+                            activeTab = MainTab.PEOPLE
+                        },
+                        icon = { Icon(Icons.Filled.Face, contentDescription = "People") },
+                        label = { Text("People") }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(bottom = if (currentOverlay == null) innerPadding.calculateBottomPadding() else 0.dp)
+        ) {
+            AnimatedContent(
+                targetState = currentOverlay,
+                transitionSpec = {
+                    (fadeIn() + scaleIn(initialScale = 0.97f)).togetherWith(fadeOut())
+                },
+                label = "overlay_transition"
+            ) { overlay ->
+                when (overlay) {
+                    null -> {
+                        when (activeTab) {
+                            MainTab.PICTURES -> {
+                                PicturesScreen(
+                                    mediaList = timelineMedia,
+                                    clutterCount = clutterCount,
+                                    hideClutter = settings.hideClutterInTimeline,
+                                    gridColumns = settings.gridColumns,
+                                    selectedIds = selectedMediaIds,
+                                    isPartialAccess = permissionState == MediaAccessState.PARTIAL,
+                                    onGrantMoreAccess = {
+                                        permissionLauncher.launch(requiredMediaPermissions())
+                                    },
+                                    onToggleHideClutter = {
+                                        viewModel.setHideClutterInTimeline(!settings.hideClutterInTimeline)
+                                    },
+                                    onChangeColumns = viewModel::setGridColumns,
+                                    onOpenSearch = { backStack = backStack + AppOverlayRoute.Search },
+                                    onOpenSettings = { showSettings = true },
+                                    onMediaClick = { item ->
+                                        backStack = backStack + AppOverlayRoute.Viewer(timelineMedia, item.mediaStoreId)
+                                    },
+                                    onToggleSelect = { item -> viewModel.toggleMediaSelection(item.mediaStoreId) },
+                                    onToggleDaySelection = viewModel::toggleDaySelection,
+                                    onSelectAll = {
+                                        viewModel.selectAll(timelineMedia.map { it.mediaStoreId })
+                                    },
+                                    onClearSelection = viewModel::clearMediaSelection,
+                                    onFavoriteSelected = {
+                                        val chosen = timelineMedia.filter { it.mediaStoreId in selectedMediaIds }
+                                        viewModel.toggleFavorite(
+                                            items = chosen,
+                                            favorite = true,
+                                            onPendingIntent = ::launchPendingIntent,
+                                            onCompletedWithoutIntent = viewModel::clearMediaSelection
+                                        )
+                                    },
+                                    onCopyToAlbumSelected = {
+                                        pendingCopyItems = timelineMedia.filter { it.mediaStoreId in selectedMediaIds }
+                                    },
+                                    onShareSelected = {
+                                        shareItems(timelineMedia.filter { it.mediaStoreId in selectedMediaIds })
+                                    },
+                                    onTrashSelected = {
+                                        val chosen = timelineMedia.filter { it.mediaStoreId in selectedMediaIds }
+                                        viewModel.requestTrash(
+                                            items = chosen,
+                                            trash = true,
+                                            onPendingIntent = ::launchPendingIntent,
+                                            onCompletedWithoutIntent = viewModel::clearMediaSelection
+                                        )
+                                    }
+                                )
+                            }
+
+                            MainTab.ALBUMS -> {
+                                AlbumsScreen(
+                                    albums = albums,
+                                    sortMode = settings.albumSortMode,
+                                    favoritesCount = favorites.size,
+                                    videosCount = videos.size,
+                                    trashCount = trashed.size,
+                                    onSortModeChange = viewModel::setAlbumSortMode,
+                                    onOpenFavorites = {
+                                        backStack = backStack + AppOverlayRoute.Album("Favorites", AlbumKind.Favorites)
+                                    },
+                                    onOpenVideos = {
+                                        backStack = backStack + AppOverlayRoute.Album("Videos", AlbumKind.Videos)
+                                    },
+                                    onOpenTrash = {
+                                        backStack = backStack + AppOverlayRoute.Album("Trash", AlbumKind.Trash)
+                                    },
+                                    onOpenCleanup = {
+                                        backStack = backStack + AppOverlayRoute.Cleanup
+                                    },
+                                    onOpenSearch = {
+                                        backStack = backStack + AppOverlayRoute.Search
+                                    },
+                                    onOpenAlbum = { album ->
+                                        backStack = backStack + AppOverlayRoute.Album(
+                                            album.bucketName,
+                                            AlbumKind.Bucket(album.bucketId)
+                                        )
+                                    },
+                                    onOpenSettings = { showSettings = true }
+                                )
+                            }
+
+                            MainTab.PEOPLE -> {
+                                PeopleScreen(
+                                    people = people,
+                                    singlePhotoPeople = singlePhotoPeople,
+                                    searchQuery = peopleSearch,
+                                    indexProgress = indexProgress,
+                                    totalFaceCount = totalFaceCount,
+                                    workState = indexWorkState,
+                                    scanStatusMessage = scanStatusMessage,
+                                    scanMetrics = scanMetrics,
+                                    isIndexingRunning = isIndexingRunning,
+                                    isReclustering = isReclustering,
+                                    settings = settings,
+                                    onSearchChange = viewModel::setPeopleSearch,
+                                    onStartScan = viewModel::startFaceScan,
+                                    onPauseScan = viewModel::pauseFaceScan,
+                                    onRecluster = viewModel::reclusterAll,
+                                    onStrictnessChange = viewModel::setStrictness,
+                                    onScanSpeedChange = viewModel::setScanSpeedMode,
+                                    onToggleMinPhotosFilter = viewModel::setMinPhotosForUnnamed,
+                                    onPersonClick = { person ->
+                                        backStack = backStack + AppOverlayRoute.Person(person.personId)
+                                    },
+                                    onMergePeople = viewModel::mergePersons,
+                                    onOpenSettings = { showSettings = true }
+                                )
+                            }
+                        }
+                    }
+
+                    is AppOverlayRoute.Album -> {
+                        val albumMedia = when (val kind = overlay.kind) {
+                            is AlbumKind.Bucket -> {
+                                val list by viewModel.observeAlbumMedia(kind.bucketId)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                                list
+                            }
+                            AlbumKind.Favorites -> favorites
+                            AlbumKind.Videos -> videos
+                            AlbumKind.Trash -> trashed
+                        }
+                        val isTrash = overlay.kind == AlbumKind.Trash
+                        AlbumDetailScreen(
+                            title = overlay.title,
+                            isTrashCollection = isTrash,
+                            mediaList = albumMedia,
+                            gridColumns = settings.gridColumns,
+                            selectedIds = selectedMediaIds,
+                            onBack = { backStack = backStack.dropLast(1) },
+                            onMediaClick = { item ->
+                                backStack = backStack + AppOverlayRoute.Viewer(albumMedia, item.mediaStoreId)
+                            },
+                            onToggleSelect = { item -> viewModel.toggleMediaSelection(item.mediaStoreId) },
+                            onToggleDaySelection = viewModel::toggleDaySelection,
+                            onSelectAll = {
+                                viewModel.selectAll(albumMedia.map { it.mediaStoreId })
+                            },
+                            onClearSelection = viewModel::clearMediaSelection,
+                            onCopyToAlbumSelected = {
+                                pendingCopyItems = albumMedia.filter { it.mediaStoreId in selectedMediaIds }
+                            },
+                            onShareSelected = {
+                                shareItems(albumMedia.filter { it.mediaStoreId in selectedMediaIds })
+                            },
+                            onTrashSelected = {
+                                val chosen = albumMedia.filter { it.mediaStoreId in selectedMediaIds }
+                                viewModel.requestTrash(
+                                    items = chosen,
+                                    trash = true,
+                                    onPendingIntent = ::launchPendingIntent,
+                                    onCompletedWithoutIntent = viewModel::clearMediaSelection
+                                )
+                            },
+                            onRestoreSelected = {
+                                val chosen = albumMedia.filter { it.mediaStoreId in selectedMediaIds }
+                                viewModel.requestTrash(
+                                    items = chosen,
+                                    trash = false,
+                                    onPendingIntent = ::launchPendingIntent,
+                                    onCompletedWithoutIntent = viewModel::clearMediaSelection
+                                )
+                            },
+                            onDeleteForeverSelected = {
+                                val chosen = albumMedia.filter { it.mediaStoreId in selectedMediaIds }
+                                viewModel.requestPermanentDelete(
+                                    items = chosen,
+                                    onPendingIntent = ::launchPendingIntent,
+                                    onCompletedWithoutIntent = viewModel::clearMediaSelection
+                                )
+                            }
+                        )
+                    }
+
+                    is AppOverlayRoute.Person -> {
+                        PersonDetailScreen(
+                            personId = overlay.personId,
+                            viewModel = viewModel,
+                            onBack = { backStack = backStack.dropLast(1) },
+                            onMediaClick = { list, item ->
+                                backStack = backStack + AppOverlayRoute.Viewer(list, item.mediaStoreId)
+                            },
+                            onShareSelected = ::shareItems
+                        )
+                    }
+
+                    is AppOverlayRoute.Viewer -> {
+                        val liveList = remember(overlay.mediaList, allMedia, trashed) {
+                            val activeIds = (allMedia + trashed).associateBy { it.mediaStoreId }
+                            overlay.mediaList.mapNotNull { activeIds[it.mediaStoreId] }
+                        }
+                        ViewerScreen(
+                            mediaList = liveList,
+                            initialMediaId = overlay.initialId,
+                            viewModel = viewModel,
+                            onBack = { backStack = backStack.dropLast(1) },
+                            onOpenPerson = { pid ->
+                                backStack = backStack + AppOverlayRoute.Person(pid)
+                            },
+                            onEditClick = { item ->
+                                backStack = backStack + AppOverlayRoute.Editor(item)
+                            },
+                            onFavoriteClick = { item ->
+                                viewModel.toggleFavorite(listOf(item), !item.isFavorite, ::launchPendingIntent)
+                            },
+                            onShareClick = { item -> shareItems(listOf(item)) },
+                            onCopyToAlbumClick = { item -> pendingCopyItems = listOf(item) },
+                            onTrashClick = { item ->
+                                viewModel.requestTrash(
+                                    items = listOf(item),
+                                    trash = true,
+                                    onPendingIntent = ::launchPendingIntent,
+                                    onCompletedWithoutIntent = {
+                                        if (liveList.size <= 1) backStack = backStack.dropLast(1)
+                                    }
+                                )
+                            }
+                        )
+                    }
+
+                    is AppOverlayRoute.Editor -> {
+                        PhotoEditorScreen(
+                            media = overlay.media,
+                            onSaved = { msg ->
+                                viewModel.postBanner(msg)
+                                viewModel.syncNow()
+                            },
+                            onBack = { backStack = backStack.dropLast(1) }
+                        )
+                    }
+
+                    AppOverlayRoute.Search -> {
+                        SearchScreen(
+                            allMedia = allMedia,
+                            namedPeople = allPersons.filter { it.name != null },
+                            gridColumns = settings.gridColumns,
+                            onBack = { backStack = backStack.dropLast(1) },
+                            onOpenPerson = { pid ->
+                                backStack = backStack + AppOverlayRoute.Person(pid)
+                            },
+                            onMediaClick = { list, item ->
+                                backStack = backStack + AppOverlayRoute.Viewer(list, item.mediaStoreId)
+                            }
+                        )
+                    }
+
+                    AppOverlayRoute.Cleanup -> {
+                        SmartCleanupScreen(
+                            allMedia = allMedia,
+                            groups = duplicateGroups,
+                            isScanning = cleanupScanning,
+                            progress = cleanupProgress,
+                            onStartScan = viewModel::startDuplicateScan,
+                            onCancelScan = viewModel::cancelDuplicateScan,
+                            onTrashItems = { items ->
+                                viewModel.requestTrash(
+                                    items = items,
+                                    trash = true,
+                                    onPendingIntent = ::launchPendingIntent,
+                                    onCompletedWithoutIntent = viewModel::startDuplicateScan
+                                )
+                            },
+                            onBack = { backStack = backStack.dropLast(1) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    pendingCopyItems?.let { itemsToCopy ->
+        CopyToAlbumDialog(
+            albumNames = albums.map { it.bucketName },
+            onDismiss = { pendingCopyItems = null },
+            onSelectAlbum = { albumName ->
+                viewModel.copyMediaToAlbum(itemsToCopy, albumName)
+                pendingCopyItems = null
+            }
+        )
+    }
+
+    similarPrompt?.let { (rejectedPersonId, candidates) ->
+        val personName = allPersons.firstOrNull { it.personId == rejectedPersonId }?.name ?: "this person"
+        val mediaById = remember(allMedia) { allMedia.associateBy { it.mediaStoreId } }
+        SimilarWrongFacesDialog(
+            personName = personName,
+            candidates = candidates,
+            mediaById = mediaById,
+            onRemoveSelected = { ids ->
+                viewModel.rejectSimilarWrongFaces(ids, rejectedPersonId)
+            },
+            onDismiss = viewModel::dismissSimilarWrongFaces
+        )
+    }
+
+    if (showSettings) {
+        SettingsBottomSheet(
+            settings = settings,
+            onThemeChange = viewModel::setThemeMode,
+            onStrictnessChange = viewModel::setStrictness,
+            onScanSpeedChange = viewModel::setScanSpeedMode,
+            onAutoScanChange = viewModel::setAutoScanNewPhotos,
+            onSkipClutterScanChange = viewModel::setSkipClutterInFaceScan,
+            onRequireChargingChange = viewModel::setRequireCharging,
+            onShowHiddenPeopleChange = viewModel::setShowHiddenPeople,
+            onSyncMediaStore = viewModel::syncNow,
+            onReclusterAll = viewModel::reclusterAll,
+            onRescanAll = viewModel::resetAndRescanAll,
+            onDismiss = { showSettings = false }
+        )
+    }
+}
+
+private enum class MediaAccessState {
+    DENIED,
+    PARTIAL,
+    FULL
+}
+
+private fun requiredMediaPermissions(): Array<String> {
+    return when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+        else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+}
+
+private fun checkMediaAccess(context: Context): MediaAccessState {
+    return when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+            val hasImages = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasVideo = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_VIDEO
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasPartial = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                ) == PackageManager.PERMISSION_GRANTED
+
+            when {
+                hasImages || hasVideo -> MediaAccessState.FULL
+                hasPartial -> MediaAccessState.PARTIAL
+                else -> MediaAccessState.DENIED
+            }
+        }
+        else -> {
+            val granted = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) MediaAccessState.FULL else MediaAccessState.DENIED
+        }
+    }
+}
