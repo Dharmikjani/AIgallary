@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.djgallery.app.data.prefs.GallerySettings
+import com.djgallery.app.data.prefs.RecognizerProfile
 import com.djgallery.app.data.prefs.ScanSpeedMode
 import com.djgallery.app.data.prefs.StrictnessLevel
 import com.djgallery.app.data.prefs.ThemeMode
@@ -33,6 +34,9 @@ fun SettingsBottomSheet(
     onThemeChange: (ThemeMode) -> Unit,
     onStrictnessChange: (StrictnessLevel) -> Unit,
     onScanSpeedChange: (ScanSpeedMode) -> Unit,
+    onRecognizerProfileChange: (RecognizerProfile) -> Unit,
+    onFlipTtaChange: (Boolean) -> Unit,
+    onIncludeVideosChange: (Boolean) -> Unit,
     onAutoScanChange: (Boolean) -> Unit,
     onSkipClutterScanChange: (Boolean) -> Unit,
     onRequireChargingChange: (Boolean) -> Unit,
@@ -81,6 +85,38 @@ fun SettingsBottomSheet(
                 text = settings.scanSpeedMode.description,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Text("Face Recognizer Model", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RecognizerProfile.entries.forEach { profile ->
+                    FilterChip(
+                        selected = settings.recognizerProfile == profile,
+                        onClick = { onRecognizerProfileChange(profile) },
+                        label = {
+                            Text(if (profile == RecognizerProfile.EXTREME_ADAFACE) "Extreme" else "Fast")
+                        }
+                    )
+                }
+            }
+            Text(
+                text = "${settings.recognizerProfile.description} • Isolated v${settings.recognizerProfile.modelVersion}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            SettingSwitchRow(
+                title = "Flip TTA (Horizontal Mirror)",
+                subtitle = "Averages normal + mirrored embeddings for better accuracy (~2× slower)",
+                checked = settings.enableFlipTta,
+                onCheckedChange = onFlipTtaChange
+            )
+
+            SettingSwitchRow(
+                title = "Include videos in face scan",
+                subtitle = "Samples up to 6 keyframes per video & adds seek chips in viewer",
+                checked = settings.includeVideosInFaceScan,
+                onCheckedChange = onIncludeVideosChange
             )
 
             Text("Face Grouping Strictness", style = MaterialTheme.typography.titleMedium)

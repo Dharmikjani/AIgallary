@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -12,7 +14,7 @@ import androidx.room.RoomDatabase
         PersonEntity::class,
         NegativeConstraintEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -24,13 +26,22 @@ abstract class GalleryDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: GalleryDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE faces ADD COLUMN videoTimestampMs INTEGER")
+            }
+        }
+
         fun getInstance(context: Context): GalleryDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     GalleryDatabase::class.java,
                     "dj_gallery.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

@@ -62,22 +62,31 @@ class FaceScanCoordinator(
         preferences.setLastScanError(null)
         _isScanning.value = true
         _metrics.value = ScanMetrics()
-        _statusMessage.value = "Loading ${settings.scanSpeedMode.label} model..."
+        _statusMessage.value = "Loading ${settings.recognizerProfile.label} model..."
         FaceScanForegroundService.start(context, "Loading offline face model...")
 
         scanJob = scope.launch {
             var totalNewFaces = 0
             var processedCount = 0
             try {
-                Log.i(TAG, "Scan started (mode=${settings.scanSpeedMode}, forceImmediate=$forceImmediate)")
-                faceEngine.warmupModels(settings.scanSpeedMode)
+                Log.i(
+                    TAG,
+                    "Scan started (det=${settings.scanSpeedMode}, rec=${settings.recognizerProfile}, flipTta=${settings.enableFlipTta}, videos=${settings.includeVideosInFaceScan}, forceImmediate=$forceImmediate)"
+                )
+                faceEngine.warmupModels(
+                    speedMode = settings.scanSpeedMode,
+                    recognizerProfile = settings.recognizerProfile,
+                    enableFlipTta = settings.enableFlipTta
+                )
                 val scanStartMs = SystemClock.elapsedRealtime()
-                _statusMessage.value = "Scanning photos..."
+                _statusMessage.value = "Scanning media..."
 
                 while (true) {
                     val currentSettings = preferences.settings.value
+                    val activeModelVersion = currentSettings.recognizerProfile.modelVersion
                     val batch = mediaDao.getPendingForFaceScan(
-                        modelVersion = FaceEngine.MODEL_VERSION,
+                        modelVersion = activeModelVersion,
+                        includeVideos = currentSettings.includeVideosInFaceScan,
                         limit = BATCH_SIZE
                     )
                     if (batch.isEmpty()) break
@@ -88,7 +97,10 @@ class FaceScanCoordinator(
                             val newIds = faceEngine.processSingleMedia(
                                 media = item,
                                 speedMode = currentSettings.scanSpeedMode,
-                                skipClutter = currentSettings.skipClutterInFaceScan
+                                recognizerProfile = currentSettings.recognizerProfile,
+                                enableFlipTta = currentSettings.enableFlipTta,
+                                skipClutter = currentSettings.skipClutterInFaceScan,
+                                includeVideos = currentSettings.includeVideosInFaceScan
                             )
                             batchNewFaces.addAll(newIds)
                             totalNewFaces += newIds.size
@@ -99,7 +111,7 @@ class FaceScanCoordinator(
                             mediaDao.updateFaceScanStatus(
                                 item.mediaStoreId,
                                 MediaEntity.STATUS_ERROR,
-                                FaceEngine.MODEL_VERSION,
+                                activeModelVersion,
                                 item.dateModifiedSec
                             )
                         }
@@ -107,7 +119,10 @@ class FaceScanCoordinator(
                         processedCount++
                         val elapsedSec = ((SystemClock.elapsedRealtime() - scanStartMs) / 1000f).coerceAtLeast(0.5f)
                         val pps = processedCount / elapsedSec
-                        val remaining = mediaDao.countPendingImages(FaceEngine.MODEL_VERSION)
+                        val remaining = mediaDao.countPendingImages(
+                            modelVersion = activeModelVersion,
+                            includeVideos = currentSettings.includeVideosInFaceScan
+                        )
                         val eta = formatEta(remaining, pps)
                         _metrics.value = ScanMetrics(photosPerSec = pps, etaText = eta)
 
@@ -124,15 +139,20 @@ class FaceScanCoordinator(
                     if (batchNewFaces.isNotEmpty()) {
                         faceEngine.clusteringManager.assignNewFacesIncremental(
                             newFaceIds = batchNewFaces,
-                            strictness = currentSettings.strictness
+                            strictness = currentSettings.strictness,
+                            modelVersion = activeModelVersion
                         )
                     }
                 }
 
                 if (totalNewFaces > 0) {
+                    val finalSettings = preferences.settings.value
                     _statusMessage.value = "Grouping faces..."
                     FaceScanForegroundService.updateNotification(context, "Grouping detected faces...")
-                    faceEngine.clusteringManager.reclusterAll(preferences.settings.value.strictness)
+                    faceEngine.clusteringManager.reclusterAll(
+                        strictness = finalSettings.strictness,
+                        modelVersion = finalSettings.recognizerProfile.modelVersion
+                    )
                 }
                 _statusMessage.value = null
             } catch (ce: CancellationException) {

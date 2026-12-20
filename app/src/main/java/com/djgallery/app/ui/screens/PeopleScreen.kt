@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -52,7 +53,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -77,6 +80,7 @@ import com.djgallery.app.ai.ScanMetrics
 import com.djgallery.app.data.local.IndexProgressRow
 import com.djgallery.app.data.local.PersonSummaryRow
 import com.djgallery.app.data.prefs.GallerySettings
+import com.djgallery.app.data.prefs.RecognizerProfile
 import com.djgallery.app.data.prefs.ScanSpeedMode
 import com.djgallery.app.data.prefs.StrictnessLevel
 import com.djgallery.app.ui.components.FaceCropTransformation
@@ -102,6 +106,9 @@ fun PeopleScreen(
     onRecluster: () -> Unit,
     onStrictnessChange: (StrictnessLevel) -> Unit,
     onScanSpeedChange: (ScanSpeedMode) -> Unit,
+    onRecognizerProfileChange: (RecognizerProfile) -> Unit,
+    onFlipTtaChange: (Boolean) -> Unit,
+    onIncludeVideosChange: (Boolean) -> Unit,
     onToggleMinPhotosFilter: (Int) -> Unit,
     onPersonClick: (PersonSummaryRow) -> Unit,
     onMergePeople: (List<Long>, Long) -> Unit,
@@ -109,6 +116,7 @@ fun PeopleScreen(
 ) {
     var selectedPersonIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var showUnreviewedSheet by remember { mutableStateOf(false) }
+    var showScanSetupDialog by remember { mutableStateOf(false) }
     val mergeMode = selectedPersonIds.isNotEmpty()
     val context = LocalContext.current
 
@@ -194,11 +202,14 @@ fun PeopleScreen(
                         isRunning = isIndexingRunning,
                         isReclustering = isReclustering,
                         settings = settings,
-                        onStartScan = onStartScan,
+                        onStartScan = { showScanSetupDialog = true },
                         onPauseScan = onPauseScan,
                         onRecluster = onRecluster,
                         onStrictnessChange = onStrictnessChange,
                         onScanSpeedChange = onScanSpeedChange,
+                        onRecognizerProfileChange = onRecognizerProfileChange,
+                        onFlipTtaChange = onFlipTtaChange,
+                        onIncludeVideosChange = onIncludeVideosChange,
                         onToggleMinPhotosFilter = onToggleMinPhotosFilter,
                         onOpenUnreviewed = { showUnreviewedSheet = true }
                     )
@@ -297,6 +308,21 @@ fun PeopleScreen(
                 }
             }
         }
+    }
+
+    if (showScanSetupDialog) {
+        ScanSetupDialog(
+            initialSettings = settings,
+            onDismiss = { showScanSetupDialog = false },
+            onConfirmStart = { detector, recognizer, flipTta, includeVideos ->
+                showScanSetupDialog = false
+                onScanSpeedChange(detector)
+                onRecognizerProfileChange(recognizer)
+                onFlipTtaChange(flipTta)
+                onIncludeVideosChange(includeVideos)
+                onStartScan()
+            }
+        )
     }
 
     if (showUnreviewedSheet) {
@@ -507,6 +533,9 @@ private fun OfflineAiStatusCard(
     onRecluster: () -> Unit,
     onStrictnessChange: (StrictnessLevel) -> Unit,
     onScanSpeedChange: (ScanSpeedMode) -> Unit,
+    onRecognizerProfileChange: (RecognizerProfile) -> Unit,
+    onFlipTtaChange: (Boolean) -> Unit,
+    onIncludeVideosChange: (Boolean) -> Unit,
     onToggleMinPhotosFilter: (Int) -> Unit,
     onOpenUnreviewed: () -> Unit
 ) {
@@ -626,6 +655,25 @@ private fun OfflineAiStatusCard(
                         label = { Text(mode.label) }
                     )
                 }
+                RecognizerProfile.entries.forEach { profile ->
+                    FilterChip(
+                        selected = settings.recognizerProfile == profile,
+                        onClick = { onRecognizerProfileChange(profile) },
+                        label = {
+                            Text(if (profile == RecognizerProfile.EXTREME_ADAFACE) "AdaFace" else "Fast MBF")
+                        }
+                    )
+                }
+                FilterChip(
+                    selected = settings.enableFlipTta,
+                    onClick = { onFlipTtaChange(!settings.enableFlipTta) },
+                    label = { Text("Flip TTA") }
+                )
+                FilterChip(
+                    selected = settings.includeVideosInFaceScan,
+                    onClick = { onIncludeVideosChange(!settings.includeVideosInFaceScan) },
+                    label = { Text("Videos") }
+                )
                 FilterChip(
                     selected = settings.minPhotosForUnnamed >= 2,
                     onClick = {
@@ -643,10 +691,130 @@ private fun OfflineAiStatusCard(
             }
 
             Text(
-                text = "Long-press people to merge • ${settings.scanSpeedMode.description}",
+                text = "Long-press people to merge • ${settings.recognizerProfile.description} • v${settings.recognizerProfile.modelVersion}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ScanSetupDialog(
+    initialSettings: GallerySettings,
+    onDismiss: () -> Unit,
+    onConfirmStart: (ScanSpeedMode, RecognizerProfile, Boolean, Boolean) -> Unit
+) {
+    var selectedDetector by remember(initialSettings) { mutableStateOf(initialSettings.scanSpeedMode) }
+    var selectedRecognizer by remember(initialSettings) { mutableStateOf(initialSettings.recognizerProfile) }
+    var flipTta by remember(initialSettings) { mutableStateOf(initialSettings.enableFlipTta) }
+    var includeVideos by remember(initialSettings) { mutableStateOf(initialSettings.includeVideosInFaceScan) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Choose Face Scan Settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Each recognizer keeps an isolated vector space so embeddings never mix.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Text("Recognizer (Speed vs Accuracy)", style = MaterialTheme.typography.labelLarge)
+                RecognizerProfile.entries.forEach { profile ->
+                    val selected = selectedRecognizer == profile
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        tonalElevation = if (selected) 4.dp else 0.dp,
+                        color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (selected) 1.5.dp else 0.5.dp,
+                                color = if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outlineVariant,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clickable { selectedRecognizer = profile }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (profile == RecognizerProfile.FAST_MBF) "Fast — w600k_mbf (v3)" else "Extreme — AdaFace IR-101 (v2)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (profile == RecognizerProfile.FAST_MBF)
+                                        "RGB • ~34× faster embedding, great everyday accuracy"
+                                    else
+                                        "BGR • Max accuracy for tough angles/lighting, much slower",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (selected) {
+                                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ScanSpeedMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = selectedDetector == mode,
+                            onClick = { selectedDetector = mode },
+                            label = { Text(if (mode == ScanSpeedMode.EXTREME) "SCRFD-10G" else "SCRFD-2.5G") }
+                        )
+                    }
+                    FilterChip(
+                        selected = flipTta,
+                        onClick = { flipTta = !flipTta },
+                        label = { Text("Flip TTA") }
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Include videos in scan", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = "Off by default • samples up to 6 keyframes/video with seek chips",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = includeVideos, onCheckedChange = { includeVideos = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirmStart(selectedDetector, selectedRecognizer, flipTta, includeVideos)
+                }
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Start Scan")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }

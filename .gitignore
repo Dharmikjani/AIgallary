@@ -8,4 +8,7 @@ captures/
 *.apk
 *.aab
 *.onnx
+web/data/
+**/__pycache__/
+*.pyc
 .DS_Store

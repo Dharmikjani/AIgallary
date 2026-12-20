@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -38,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccountCircle
@@ -160,6 +162,7 @@ fun ViewerScreen(
     var selectedFaceForSheet by remember { mutableStateOf<FaceWithPersonRow?>(null) }
     var pendingManualBox by remember { mutableStateOf<FloatArray?>(null) }
     var showPersonPickerForFace by remember { mutableStateOf<FaceWithPersonRow?>(null) }
+    var showSplitFaceDialogForFace by remember { mutableStateOf<FaceWithPersonRow?>(null) }
     var showRenamePersonDialog by remember { mutableStateOf<Pair<Long, String?>?>(null) }
 
     LaunchedEffect(pagerState.currentPage) {
@@ -182,7 +185,9 @@ fun ViewerScreen(
             if (item.isVideo) {
                 VideoViewerPage(
                     media = item,
-                    isActivePage = page == pagerState.currentPage
+                    faces = if (page == pagerState.currentPage) faces else emptyList(),
+                    isActivePage = page == pagerState.currentPage,
+                    showChrome = showChrome
                 )
             } else {
                 PhotoViewerPage(
@@ -482,6 +487,15 @@ fun ViewerScreen(
                     }
                 )
 
+                ListItem(
+                    leadingContent = { Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = null) },
+                    headlineContent = { Text("Split to new person") },
+                    modifier = Modifier.clickable {
+                        selectedFaceForSheet = null
+                        showSplitFaceDialogForFace = face
+                    }
+                )
+
                 face.personId?.let { pid ->
                     ListItem(
                         leadingContent = {
@@ -566,6 +580,22 @@ fun ViewerScreen(
             onConfirm = { newName ->
                 viewModel.renamePerson(pid, newName)
                 showRenamePersonDialog = null
+            }
+        )
+    }
+
+    showSplitFaceDialogForFace?.let { face ->
+        RenamePersonDialog(
+            title = "Split to New Person",
+            initialName = "",
+            onDismiss = { showSplitFaceDialogForFace = null },
+            onConfirm = { newName ->
+                viewModel.splitSingleFaceToNewPerson(
+                    faceId = face.faceId,
+                    oldPersonId = face.personId,
+                    newName = newName
+                )
+                showSplitFaceDialogForFace = null
             }
         )
     }
@@ -840,7 +870,9 @@ private fun PhotoViewerPage(
 @Composable
 private fun VideoViewerPage(
     media: MediaEntity,
-    isActivePage: Boolean
+    faces: List<FaceWithPersonRow>,
+    isActivePage: Boolean,
+    showChrome: Boolean
 ) {
     val context = LocalContext.current
     var muted by remember(media.mediaStoreId) { mutableStateOf(false) }
@@ -860,6 +892,11 @@ private fun VideoViewerPage(
 
     DisposableEffect(media.mediaStoreId) {
         onDispose { player.release() }
+    }
+
+    val seekableFaces = remember(faces) {
+        faces.filter { it.videoTimestampMs != null }
+            .sortedBy { it.videoTimestampMs ?: 0L }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -888,7 +925,56 @@ private fun VideoViewerPage(
                 )
             }
         }
+
+        AnimatedVisibility(
+            visible = showChrome && seekableFaces.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(bottom = 112.dp, start = 12.dp, end = 12.dp)
+        ) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(seekableFaces, key = { it.faceId }) { face ->
+                    val tsMs = face.videoTimestampMs ?: 0L
+                    val labelName = face.personName ?: "Person #${face.personId ?: "?"}"
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            player.seekTo(tsMs)
+                            player.playWhenReady = true
+                        },
+                        label = {
+                            Text(
+                                text = "$labelName • ${formatVideoTimestamp(tsMs)}",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Face,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                }
+            }
+        }
     }
+}
+
+private fun formatVideoTimestamp(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%d:%02d", mins, secs)
 }
 
 @Composable
@@ -912,13 +998,14 @@ private fun DetailLine(label: String, value: String) {
 @Composable
 fun RenamePersonDialog(
     initialName: String,
+    title: String = "Name Person",
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
     var text by remember { mutableStateOf(initialName) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Name Person") },
+        title = { Text(title) },
         text = {
             OutlinedTextField(
                 value = text,

@@ -19,7 +19,8 @@ data class FaceWithPersonRow(
     val personName: String?,
     val assignmentSource: Int,
     val isManualBox: Boolean,
-    val isIgnored: Boolean
+    val isIgnored: Boolean,
+    val videoTimestampMs: Long?
 )
 
 @Dao
@@ -31,17 +32,17 @@ interface FaceDao {
             f.leftNorm, f.topNorm, f.rightNorm, f.bottomNorm,
             f.detScore, f.qualityScore,
             f.personId, p.name AS personName,
-            f.assignmentSource, f.isManualBox, f.isIgnored
+            f.assignmentSource, f.isManualBox, f.isIgnored, f.videoTimestampMs
         FROM faces f
         LEFT JOIN persons p ON f.personId = p.personId
-        WHERE f.mediaStoreId = :mediaStoreId AND f.isIgnored = 0
-        ORDER BY f.leftNorm ASC
+        WHERE f.mediaStoreId = :mediaStoreId AND f.isIgnored = 0 AND f.modelVersion = :modelVersion
+        ORDER BY COALESCE(f.videoTimestampMs, 0) ASC, f.leftNorm ASC
         """
     )
-    fun observeFacesForMedia(mediaStoreId: Long): Flow<List<FaceWithPersonRow>>
+    fun observeFacesForMedia(mediaStoreId: Long, modelVersion: Int): Flow<List<FaceWithPersonRow>>
 
-    @Query("SELECT COUNT(*) FROM faces WHERE isIgnored = 0")
-    fun observeTotalFaceCount(): Flow<Int>
+    @Query("SELECT COUNT(*) FROM faces WHERE isIgnored = 0 AND modelVersion = :modelVersion")
+    fun observeTotalFaceCount(modelVersion: Int): Flow<Int>
 
     @Query("SELECT * FROM faces WHERE mediaStoreId = :mediaStoreId")
     suspend fun getFacesForMedia(mediaStoreId: Long): List<FaceEntity>

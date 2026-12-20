@@ -27,6 +27,7 @@ import com.djgallery.app.data.local.PersonSummaryRow
 import com.djgallery.app.data.media.MediaRepository
 import com.djgallery.app.data.prefs.AlbumSortMode
 import com.djgallery.app.data.prefs.GallerySettings
+import com.djgallery.app.data.prefs.RecognizerProfile
 import com.djgallery.app.data.prefs.ScanSpeedMode
 import com.djgallery.app.data.prefs.StrictnessLevel
 import com.djgallery.app.data.prefs.ThemeMode
@@ -90,10 +91,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val indexProgress: StateFlow<IndexProgressRow> = mediaRepo.observeFaceIndexProgress()
+    val indexProgress: StateFlow<IndexProgressRow> = settings
+        .flatMapLatest { s ->
+            mediaRepo.observeFaceIndexProgress(
+                modelVersion = s.recognizerProfile.modelVersion,
+                includeVideos = s.includeVideosInFaceScan
+            )
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), IndexProgressRow(0, 0, 0, 0))
 
-    val totalFaceCount: StateFlow<Int> = faceDao.observeTotalFaceCount()
+    val totalFaceCount: StateFlow<Int> = settings
+        .flatMapLatest { s ->
+            faceDao.observeTotalFaceCount(s.recognizerProfile.modelVersion)
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val indexWorkState: StateFlow<WorkInfo.State?> = WorkManager.getInstance(app)
@@ -118,7 +128,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         .flatMapLatest { s ->
             personDao.observePeopleSummaries(
                 includeHidden = s.showHiddenPeople,
-                minPhotoCount = s.minPhotosForUnnamed
+                minPhotoCount = s.minPhotosForUnnamed,
+                modelVersion = s.recognizerProfile.modelVersion
             )
         }
         .combine(_peopleSearch) { list, query ->
@@ -128,9 +139,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val allPersonsForPicker: StateFlow<List<PersonSummaryRow>> =
-        personDao.observePeopleSummaries(includeHidden = true, minPhotoCount = 1)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allPersonsForPicker: StateFlow<List<PersonSummaryRow>> = settings
+        .flatMapLatest { s ->
+            personDao.observePeopleSummaries(
+                includeHidden = true,
+                minPhotoCount = 1,
+                modelVersion = s.recognizerProfile.modelVersion
+            )
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val singlePhotoPeople: StateFlow<List<PersonSummaryRow>> =
         allPersonsForPicker.map { list ->
@@ -185,9 +202,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun maybeAutoEnqueueScan() {
-        if (!settings.value.autoScanNewPhotos) return
+        val current = settings.value
+        if (!current.autoScanNewPhotos) return
         val hasPending = app.database.mediaDao()
-            .getPendingForFaceScan(FaceEngine.MODEL_VERSION, 1)
+            .getPendingForFaceScan(
+                modelVersion = current.recognizerProfile.modelVersion,
+                includeVideos = current.includeVideosInFaceScan,
+                limit = 1
+            )
             .isNotEmpty()
         if (hasPending) {
             scanCoordinator.startScan(forceImmediate = false)
@@ -214,8 +236,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _isReclustering.value = true
             try {
-                clustering.reclusterAll(settings.value.strictness)
-                _statusBanner.value = "Re-clustered people with ${settings.value.strictness.label} mode"
+                val s = settings.value
+                clustering.reclusterAll(s.strictness, s.recognizerProfile.modelVersion)
+                _statusBanner.value = "Re-clustered people with ${s.strictness.label} mode"
             } finally {
                 _isReclustering.value = false
             }
@@ -274,17 +297,24 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         mediaRepo.observeByBucket(bucketId)
 
     fun observePersonMedia(personId: Long): Flow<List<MediaEntity>> =
-        personDao.observeMediaForPerson(personId)
+        settings.flatMapLatest { s ->
+            personDao.observeMediaForPerson(personId, s.recognizerProfile.modelVersion)
+        }
 
     fun observePerson(personId: Long): Flow<PersonEntity?> =
         personDao.observePerson(personId)
 
     fun observeFacesForMedia(mediaStoreId: Long): Flow<List<FaceWithPersonRow>> =
-        faceDao.observeFacesForMedia(mediaStoreId)
+        settings.flatMapLatest { s ->
+            faceDao.observeFacesForMedia(mediaStoreId, s.recognizerProfile.modelVersion)
+        }
 
     fun setGridColumns(cols: Int) = prefs.setGridColumns(cols)
     fun setStrictness(level: StrictnessLevel) = prefs.setStrictness(level)
     fun setScanSpeedMode(mode: ScanSpeedMode) = prefs.setScanSpeedMode(mode)
+    fun setRecognizerProfile(profile: RecognizerProfile) = prefs.setRecognizerProfile(profile)
+    fun setEnableFlipTta(enabled: Boolean) = prefs.setEnableFlipTta(enabled)
+    fun setIncludeVideosInFaceScan(enabled: Boolean) = prefs.setIncludeVideosInFaceScan(enabled)
     fun setAlbumSortMode(mode: AlbumSortMode) = prefs.setAlbumSortMode(mode)
     fun setMinPhotosForUnnamed(count: Int) = prefs.setMinPhotosForUnnamed(count)
     fun setRequireCharging(requireCharging: Boolean) = prefs.setRequireCharging(requireCharging)
@@ -331,7 +361,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun mergePersons(sourceIds: List<Long>, targetId: Long) {
         viewModelScope.launch {
-            val res = clustering.mergePersons(sourceIds, targetId, settings.value.strictness)
+            val s = settings.value
+            val res = clustering.mergePersons(sourceIds, targetId, s.strictness, s.recognizerProfile.modelVersion)
             val suffix = if (res.autoPulledCount > 0) " (+${res.autoPulledCount} matching photos pulled)" else ""
             _statusBanner.value = "Merged ${res.mergedCount} clusters$suffix"
         }
@@ -339,11 +370,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun rejectFaceFromPerson(faceId: Long, personId: Long) {
         viewModelScope.launch {
+            val s = settings.value
             val result = clustering.rejectFacesFromPerson(
                 faceIds = listOf(faceId),
                 rejectedPersonId = personId,
-                strictness = settings.value.strictness,
-                suggestSimilar = true
+                strictness = s.strictness,
+                suggestSimilar = true,
+                modelVersion = s.recognizerProfile.modelVersion
             )
             _pendingRejectionUndo.value = result.undoSnapshot
             _statusBanner.value = "Removed & blocked from this person"
@@ -355,6 +388,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun rejectMediaFacesFromPerson(mediaIds: Set<Long>, personId: Long) {
         viewModelScope.launch {
+            val s = settings.value
             val facesToReject = mediaIds.flatMap { mid ->
                 faceDao.getFacesForMedia(mid).filter { it.personId == personId }.map { it.faceId }
             }
@@ -362,8 +396,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val result = clustering.rejectFacesFromPerson(
                     faceIds = facesToReject,
                     rejectedPersonId = personId,
-                    strictness = settings.value.strictness,
-                    suggestSimilar = true
+                    strictness = s.strictness,
+                    suggestSimilar = true,
+                    modelVersion = s.recognizerProfile.modelVersion
                 )
                 _pendingRejectionUndo.value = result.undoSnapshot
                 _statusBanner.value = "Removed ${facesToReject.size} photos from this person"
@@ -379,11 +414,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _similarWrongFacesPrompt.value = null
         if (faceIds.isEmpty()) return
         viewModelScope.launch {
+            val s = settings.value
             val result = clustering.rejectFacesFromPerson(
                 faceIds = faceIds,
                 rejectedPersonId = personId,
-                strictness = settings.value.strictness,
-                suggestSimilar = false
+                strictness = s.strictness,
+                suggestSimilar = false,
+                modelVersion = s.recognizerProfile.modelVersion
             )
             _pendingRejectionUndo.value = result.undoSnapshot
             _statusBanner.value = "Removed ${faceIds.size} similar wrong photos"
@@ -440,6 +477,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun ignoreMediaFacesFromPerson(mediaIds: Set<Long>, personId: Long) {
+        viewModelScope.launch {
+            val faceIds = mediaIds.flatMap { mid ->
+                faceDao.getFacesForMedia(mid).filter { it.personId == personId }.map { it.faceId }
+            }
+            for (fid in faceIds) {
+                clustering.ignoreFace(fid)
+            }
+            if (faceIds.isNotEmpty()) {
+                _statusBanner.value = "Ignored ${faceIds.size} face box${if (faceIds.size == 1) "" else "es"}"
+            }
+            clearMediaSelection()
+        }
+    }
+
     fun addManualFaceTag(
         media: MediaEntity,
         leftNorm: Float,
@@ -450,6 +502,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         newPersonName: String?
     ) {
         viewModelScope.launch {
+            val s = settings.value
             val id = faceEngine.addManualFaceTag(
                 media = media,
                 leftNorm = leftNorm,
@@ -458,8 +511,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 bottomNorm = bottomNorm,
                 targetPersonId = targetPersonId,
                 newPersonName = newPersonName,
-                strictness = settings.value.strictness,
-                speedMode = settings.value.scanSpeedMode
+                strictness = s.strictness,
+                speedMode = s.scanSpeedMode,
+                recognizerProfile = s.recognizerProfile,
+                enableFlipTta = s.enableFlipTta
             )
             if (id != null) {
                 _statusBanner.value = "Manual face tag added"

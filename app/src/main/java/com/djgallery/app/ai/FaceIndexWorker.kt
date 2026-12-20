@@ -40,8 +40,13 @@ class FaceIndexWorker(
         }
 
         // Load ONNX models upfront so any asset/runtime issue surfaces clearly
+        val initialSettings = prefs.settings.value
         try {
-            faceEngine.warmupModels(prefs.settings.value.scanSpeedMode)
+            faceEngine.warmupModels(
+                speedMode = initialSettings.scanSpeedMode,
+                recognizerProfile = initialSettings.recognizerProfile,
+                enableFlipTta = initialSettings.enableFlipTta
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -55,13 +60,17 @@ class FaceIndexWorker(
         var totalNewFaces = 0
 
         return try {
-            if (mediaDao.getPendingForFaceScan(FaceEngine.MODEL_VERSION, 1).isEmpty()) {
+            val initModelVersion = initialSettings.recognizerProfile.modelVersion
+            if (mediaDao.getPendingForFaceScan(initModelVersion, initialSettings.includeVideosInFaceScan, 1).isEmpty()) {
                 app.mediaRepository.syncWithMediaStore()
             }
 
             while (!isStopped) {
+                val currentSettings = prefs.settings.value
+                val activeModelVersion = currentSettings.recognizerProfile.modelVersion
                 val batch = mediaDao.getPendingForFaceScan(
-                    modelVersion = FaceEngine.MODEL_VERSION,
+                    modelVersion = activeModelVersion,
+                    includeVideos = currentSettings.includeVideosInFaceScan,
                     limit = BATCH_SIZE
                 )
                 if (batch.isEmpty()) break
@@ -70,11 +79,13 @@ class FaceIndexWorker(
                 for (item in batch) {
                     if (isStopped) break
                     try {
-                        val currentSettings = prefs.settings.value
                         val newIds = faceEngine.processSingleMedia(
                             media = item,
                             speedMode = currentSettings.scanSpeedMode,
-                            skipClutter = currentSettings.skipClutterInFaceScan
+                            recognizerProfile = currentSettings.recognizerProfile,
+                            enableFlipTta = currentSettings.enableFlipTta,
+                            skipClutter = currentSettings.skipClutterInFaceScan,
+                            includeVideos = currentSettings.includeVideosInFaceScan
                         )
                         batchNewFaces.addAll(newIds)
                         totalNewFaces += newIds.size
@@ -85,7 +96,7 @@ class FaceIndexWorker(
                         mediaDao.updateFaceScanStatus(
                             item.mediaStoreId,
                             MediaEntity.STATUS_ERROR,
-                            FaceEngine.MODEL_VERSION,
+                            activeModelVersion,
                             item.dateModifiedSec
                         )
                     }
@@ -102,13 +113,18 @@ class FaceIndexWorker(
                 if (batchNewFaces.isNotEmpty()) {
                     clustering.assignNewFacesIncremental(
                         newFaceIds = batchNewFaces,
-                        strictness = prefs.settings.value.strictness
+                        strictness = currentSettings.strictness,
+                        modelVersion = activeModelVersion
                     )
                 }
             }
 
             if (!isStopped && totalNewFaces > 0) {
-                clustering.reclusterAll(prefs.settings.value.strictness)
+                val finalSettings = prefs.settings.value
+                clustering.reclusterAll(
+                    strictness = finalSettings.strictness,
+                    modelVersion = finalSettings.recognizerProfile.modelVersion
+                )
             }
 
             Result.success(Data.Builder().putInt(KEY_PROCESSED, totalProcessed).build())

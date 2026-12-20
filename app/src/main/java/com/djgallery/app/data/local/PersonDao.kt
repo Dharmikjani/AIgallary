@@ -33,51 +33,51 @@ interface PersonDao {
             COALESCE(
                 (SELECT mCover.contentUri FROM faces fCover
                  INNER JOIN media_items mCover ON mCover.mediaStoreId = fCover.mediaStoreId
-                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND mCover.isTrashed = 0 LIMIT 1),
+                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND fCover.modelVersion = :modelVersion AND mCover.isTrashed = 0 LIMIT 1),
                 (SELECT mBest.contentUri FROM faces fBest
                  INNER JOIN media_items mBest ON mBest.mediaStoreId = fBest.mediaStoreId
-                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND mBest.isTrashed = 0
+                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND fBest.modelVersion = :modelVersion AND mBest.isTrashed = 0
                  ORDER BY fBest.qualityScore DESC, mBest.dateTakenMs DESC LIMIT 1)
             ) AS coverUri,
             COALESCE(
                 (SELECT fCover.leftNorm FROM faces fCover
                  INNER JOIN media_items mCover ON mCover.mediaStoreId = fCover.mediaStoreId
-                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND mCover.isTrashed = 0 LIMIT 1),
+                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND fCover.modelVersion = :modelVersion AND mCover.isTrashed = 0 LIMIT 1),
                 (SELECT fBest.leftNorm FROM faces fBest
                  INNER JOIN media_items mBest ON mBest.mediaStoreId = fBest.mediaStoreId
-                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND mBest.isTrashed = 0
+                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND fBest.modelVersion = :modelVersion AND mBest.isTrashed = 0
                  ORDER BY fBest.qualityScore DESC, mBest.dateTakenMs DESC LIMIT 1)
             ) AS coverLeftNorm,
             COALESCE(
                 (SELECT fCover.topNorm FROM faces fCover
                  INNER JOIN media_items mCover ON mCover.mediaStoreId = fCover.mediaStoreId
-                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND mCover.isTrashed = 0 LIMIT 1),
+                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND fCover.modelVersion = :modelVersion AND mCover.isTrashed = 0 LIMIT 1),
                 (SELECT fBest.topNorm FROM faces fBest
                  INNER JOIN media_items mBest ON mBest.mediaStoreId = fBest.mediaStoreId
-                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND mBest.isTrashed = 0
+                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND fBest.modelVersion = :modelVersion AND mBest.isTrashed = 0
                  ORDER BY fBest.qualityScore DESC, mBest.dateTakenMs DESC LIMIT 1)
             ) AS coverTopNorm,
             COALESCE(
                 (SELECT fCover.rightNorm FROM faces fCover
                  INNER JOIN media_items mCover ON mCover.mediaStoreId = fCover.mediaStoreId
-                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND mCover.isTrashed = 0 LIMIT 1),
+                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND fCover.modelVersion = :modelVersion AND mCover.isTrashed = 0 LIMIT 1),
                 (SELECT fBest.rightNorm FROM faces fBest
                  INNER JOIN media_items mBest ON mBest.mediaStoreId = fBest.mediaStoreId
-                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND mBest.isTrashed = 0
+                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND fBest.modelVersion = :modelVersion AND mBest.isTrashed = 0
                  ORDER BY fBest.qualityScore DESC, mBest.dateTakenMs DESC LIMIT 1)
             ) AS coverRightNorm,
             COALESCE(
                 (SELECT fCover.bottomNorm FROM faces fCover
                  INNER JOIN media_items mCover ON mCover.mediaStoreId = fCover.mediaStoreId
-                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND mCover.isTrashed = 0 LIMIT 1),
+                 WHERE fCover.faceId = p.coverFaceId AND fCover.personId = p.personId AND fCover.isIgnored = 0 AND fCover.modelVersion = :modelVersion AND mCover.isTrashed = 0 LIMIT 1),
                 (SELECT fBest.bottomNorm FROM faces fBest
                  INNER JOIN media_items mBest ON mBest.mediaStoreId = fBest.mediaStoreId
-                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND mBest.isTrashed = 0
+                 WHERE fBest.personId = p.personId AND fBest.isIgnored = 0 AND fBest.modelVersion = :modelVersion AND mBest.isTrashed = 0
                  ORDER BY fBest.qualityScore DESC, mBest.dateTakenMs DESC LIMIT 1)
             ) AS coverBottomNorm,
             COALESCE(MAX(m.dateTakenMs), p.createdAtMs) AS latestDateMs
         FROM persons p
-        INNER JOIN faces f ON f.personId = p.personId AND f.isIgnored = 0
+        INNER JOIN faces f ON f.personId = p.personId AND f.isIgnored = 0 AND f.modelVersion = :modelVersion
         INNER JOIN media_items m ON m.mediaStoreId = f.mediaStoreId AND m.isTrashed = 0
         WHERE (:includeHidden = 1 OR p.isHidden = 0)
         GROUP BY p.personId
@@ -85,17 +85,17 @@ interface PersonDao {
         ORDER BY p.isPinned DESC, (p.name IS NOT NULL) DESC, photoCount DESC, latestDateMs DESC
         """
     )
-    fun observePeopleSummaries(includeHidden: Boolean, minPhotoCount: Int): Flow<List<PersonSummaryRow>>
+    fun observePeopleSummaries(includeHidden: Boolean, minPhotoCount: Int, modelVersion: Int): Flow<List<PersonSummaryRow>>
 
     @Query(
         """
         SELECT DISTINCT m.* FROM media_items m
         INNER JOIN faces f ON f.mediaStoreId = m.mediaStoreId
-        WHERE f.personId = :personId AND f.isIgnored = 0 AND m.isTrashed = 0
+        WHERE f.personId = :personId AND f.isIgnored = 0 AND f.modelVersion = :modelVersion AND m.isTrashed = 0
         ORDER BY m.dateTakenMs DESC, m.mediaStoreId DESC
         """
     )
-    fun observeMediaForPerson(personId: Long): Flow<List<MediaEntity>>
+    fun observeMediaForPerson(personId: Long, modelVersion: Int): Flow<List<MediaEntity>>
 
     @Query("SELECT * FROM persons WHERE personId = :personId LIMIT 1")
     fun observePerson(personId: Long): Flow<PersonEntity?>

@@ -52,7 +52,8 @@ data class FaceEntity(
     val assignmentSource: Int = SOURCE_AUTO,
     val isManualBox: Boolean = false,
     val isIgnored: Boolean = false,
-    val modelVersion: Int = 1
+    val modelVersion: Int = 1,
+    val videoTimestampMs: Long? = null
 ) {
     companion object {
         const val SOURCE_AUTO = 0

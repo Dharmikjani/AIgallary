@@ -89,14 +89,14 @@ interface MediaDao {
         """
         SELECT
             COUNT(*) AS totalImages,
-            SUM(CASE WHEN faceScanStatus = 1 AND faceScanModelVersion >= :modelVersion THEN 1 ELSE 0 END) AS scannedImages,
-            SUM(CASE WHEN faceScanStatus = 0 OR (faceScanStatus = 1 AND faceScanModelVersion < :modelVersion) THEN 1 ELSE 0 END) AS pendingImages,
-            SUM(CASE WHEN faceScanStatus = 3 THEN 1 ELSE 0 END) AS errorImages
+            SUM(CASE WHEN faceScanStatus = 1 AND faceScanModelVersion = :modelVersion THEN 1 ELSE 0 END) AS scannedImages,
+            SUM(CASE WHEN faceScanStatus = 0 OR (faceScanStatus IN (1, 2) AND faceScanModelVersion != :modelVersion) THEN 1 ELSE 0 END) AS pendingImages,
+            SUM(CASE WHEN faceScanStatus = 3 AND faceScanModelVersion = :modelVersion THEN 1 ELSE 0 END) AS errorImages
         FROM media_items
-        WHERE isTrashed = 0 AND isVideo = 0
+        WHERE isTrashed = 0 AND (:includeVideos = 1 OR isVideo = 0)
         """
     )
-    fun observeFaceIndexProgress(modelVersion: Int): Flow<IndexProgressRow>
+    fun observeFaceIndexProgress(modelVersion: Int, includeVideos: Boolean): Flow<IndexProgressRow>
 
     @Query("SELECT * FROM media_items WHERE mediaStoreId = :id LIMIT 1")
     suspend fun getById(id: Long): MediaEntity?
@@ -107,13 +107,13 @@ interface MediaDao {
     @Query(
         """
         SELECT * FROM media_items
-        WHERE isTrashed = 0 AND isVideo = 0
-          AND (faceScanStatus = 0 OR (faceScanStatus = 1 AND faceScanModelVersion < :modelVersion))
+        WHERE isTrashed = 0 AND (:includeVideos = 1 OR isVideo = 0)
+          AND (faceScanStatus = 0 OR (faceScanStatus IN (1, 2) AND faceScanModelVersion != :modelVersion))
         ORDER BY dateTakenMs DESC
         LIMIT :limit
         """
     )
-    suspend fun getPendingForFaceScan(modelVersion: Int, limit: Int): List<MediaEntity>
+    suspend fun getPendingForFaceScan(modelVersion: Int, includeVideos: Boolean, limit: Int): List<MediaEntity>
 
     @Upsert
     suspend fun upsertAll(items: List<MediaEntity>)
@@ -144,12 +144,12 @@ interface MediaDao {
     @Query(
         """
         SELECT COUNT(*) FROM media_items
-        WHERE isTrashed = 0 AND isVideo = 0
-          AND (faceScanStatus = 0 OR (faceScanStatus = 1 AND faceScanModelVersion < :modelVersion))
+        WHERE isTrashed = 0 AND (:includeVideos = 1 OR isVideo = 0)
+          AND (faceScanStatus = 0 OR (faceScanStatus IN (1, 2) AND faceScanModelVersion != :modelVersion))
         """
     )
-    suspend fun countPendingImages(modelVersion: Int): Int
+    suspend fun countPendingImages(modelVersion: Int, includeVideos: Boolean): Int
 
-    @Query("UPDATE media_items SET faceScanStatus = 0, faceScanModelVersion = 0 WHERE isTrashed = 0 AND isVideo = 0")
+    @Query("UPDATE media_items SET faceScanStatus = 0, faceScanModelVersion = 0 WHERE isTrashed = 0")
     suspend fun resetAllFaceScans()
 }

@@ -44,17 +44,45 @@ enum class ScanSpeedMode(
     EXTREME(
         label = "Extreme",
         modelAsset = "models/det_10g.onnx",
-        description = "SCRFD-10G + AdaFace IR-101 + Flip TTA: max accuracy"
+        description = "SCRFD-10G detector: max recall on small/side faces"
     ),
     BALANCED(
         label = "Balanced",
         modelAsset = "models/scrfd_2.5g_bnkps.onnx",
-        description = "SCRFD-2.5G + AdaFace IR-101 + Flip TTA: faster detect"
+        description = "SCRFD-2.5G detector: faster detection"
     );
 
     companion object {
         fun fromOrdinal(ordinal: Int): ScanSpeedMode =
             entries.getOrElse(ordinal) { EXTREME }
+    }
+}
+
+enum class RecognizerProfile(
+    val label: String,
+    val modelAsset: String,
+    val useBgr: Boolean,
+    val modelVersion: Int,
+    val description: String
+) {
+    EXTREME_ADAFACE(
+        label = "Extreme (AdaFace IR-101)",
+        modelAsset = "models/adaface_ir_101.onnx",
+        useBgr = true,
+        modelVersion = 2,
+        description = "AdaFace IR-101 (BGR, max accuracy)"
+    ),
+    FAST_MBF(
+        label = "Fast (w600k_mbf)",
+        modelAsset = "models/w600k_mbf.onnx",
+        useBgr = false,
+        modelVersion = 3,
+        description = "w600k_mbf (RGB, much faster embedding)"
+    );
+
+    companion object {
+        fun fromOrdinal(ordinal: Int): RecognizerProfile =
+            entries.getOrElse(ordinal) { EXTREME_ADAFACE }
     }
 }
 
@@ -84,6 +112,9 @@ data class GallerySettings(
     val gridColumns: Int = 4,
     val strictness: StrictnessLevel = StrictnessLevel.BALANCED,
     val scanSpeedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
+    val recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
+    val enableFlipTta: Boolean = true,
+    val includeVideosInFaceScan: Boolean = false,
     val albumSortMode: AlbumSortMode = AlbumSortMode.NEWEST,
     val minPhotosForUnnamed: Int = 2,
     val requireCharging: Boolean = false,
@@ -106,6 +137,9 @@ class AppPreferences(context: Context) {
             gridColumns = prefs.getInt(KEY_GRID_COLUMNS, 4).coerceIn(3, 5),
             strictness = StrictnessLevel.fromOrdinal(prefs.getInt(KEY_STRICTNESS, StrictnessLevel.BALANCED.ordinal)),
             scanSpeedMode = ScanSpeedMode.fromOrdinal(prefs.getInt(KEY_SCAN_SPEED, ScanSpeedMode.EXTREME.ordinal)),
+            recognizerProfile = RecognizerProfile.fromOrdinal(prefs.getInt(KEY_RECOGNIZER_PROFILE, RecognizerProfile.EXTREME_ADAFACE.ordinal)),
+            enableFlipTta = prefs.getBoolean(KEY_ENABLE_FLIP_TTA, true),
+            includeVideosInFaceScan = prefs.getBoolean(KEY_INCLUDE_VIDEOS_SCAN, false),
             albumSortMode = AlbumSortMode.fromOrdinal(prefs.getInt(KEY_ALBUM_SORT, AlbumSortMode.NEWEST.ordinal)),
             minPhotosForUnnamed = prefs.getInt(KEY_MIN_PHOTOS_UNNAMED, 2).coerceIn(1, 5),
             requireCharging = prefs.getBoolean(KEY_REQUIRE_CHARGING, false),
@@ -132,6 +166,21 @@ class AppPreferences(context: Context) {
     fun setScanSpeedMode(mode: ScanSpeedMode) {
         prefs.edit().putInt(KEY_SCAN_SPEED, mode.ordinal).apply()
         _settings.value = _settings.value.copy(scanSpeedMode = mode)
+    }
+
+    fun setRecognizerProfile(profile: RecognizerProfile) {
+        prefs.edit().putInt(KEY_RECOGNIZER_PROFILE, profile.ordinal).apply()
+        _settings.value = _settings.value.copy(recognizerProfile = profile)
+    }
+
+    fun setEnableFlipTta(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ENABLE_FLIP_TTA, enabled).apply()
+        _settings.value = _settings.value.copy(enableFlipTta = enabled)
+    }
+
+    fun setIncludeVideosInFaceScan(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_INCLUDE_VIDEOS_SCAN, enabled).apply()
+        _settings.value = _settings.value.copy(includeVideosInFaceScan = enabled)
     }
 
     fun setAlbumSortMode(mode: AlbumSortMode) {
@@ -184,6 +233,9 @@ class AppPreferences(context: Context) {
         const val KEY_GRID_COLUMNS = "grid_columns"
         const val KEY_STRICTNESS = "strictness"
         const val KEY_SCAN_SPEED = "scan_speed_mode"
+        const val KEY_RECOGNIZER_PROFILE = "recognizer_profile"
+        const val KEY_ENABLE_FLIP_TTA = "enable_flip_tta"
+        const val KEY_INCLUDE_VIDEOS_SCAN = "include_videos_in_face_scan"
         const val KEY_ALBUM_SORT = "album_sort_mode"
         const val KEY_MIN_PHOTOS_UNNAMED = "min_photos_unnamed"
         const val KEY_REQUIRE_CHARGING = "require_charging"

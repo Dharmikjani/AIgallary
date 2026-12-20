@@ -217,6 +217,13 @@ fun PersonDetailScreen(
                         }
                         IconButton(
                             onClick = {
+                                viewModel.ignoreMediaFacesFromPerson(selectedIds, personId)
+                            }
+                        ) {
+                            Icon(Icons.Outlined.VisibilityOff, contentDescription = "Ignore face boxes")
+                        }
+                        IconButton(
+                            onClick = {
                                 val chosen = mediaList.filter { it.mediaStoreId in selectedIds }
                                 onShareSelected(chosen)
                             }

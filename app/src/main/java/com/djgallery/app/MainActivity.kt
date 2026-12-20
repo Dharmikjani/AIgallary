@@ -381,6 +381,9 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onRecluster = viewModel::reclusterAll,
                                     onStrictnessChange = viewModel::setStrictness,
                                     onScanSpeedChange = viewModel::setScanSpeedMode,
+                                    onRecognizerProfileChange = viewModel::setRecognizerProfile,
+                                    onFlipTtaChange = viewModel::setEnableFlipTta,
+                                    onIncludeVideosChange = viewModel::setIncludeVideosInFaceScan,
                                     onToggleMinPhotosFilter = viewModel::setMinPhotosForUnnamed,
                                     onPersonClick = { person ->
                                         backStack = backStack + AppOverlayRoute.Person(person.personId)
@@ -582,6 +585,9 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
             onThemeChange = viewModel::setThemeMode,
             onStrictnessChange = viewModel::setStrictness,
             onScanSpeedChange = viewModel::setScanSpeedMode,
+            onRecognizerProfileChange = viewModel::setRecognizerProfile,
+            onFlipTtaChange = viewModel::setEnableFlipTta,
+            onIncludeVideosChange = viewModel::setIncludeVideosInFaceScan,
             onAutoScanChange = viewModel::setAutoScanNewPhotos,
             onSkipClutterScanChange = viewModel::setSkipClutterInFaceScan,
             onRequireChargingChange = viewModel::setRequireCharging,

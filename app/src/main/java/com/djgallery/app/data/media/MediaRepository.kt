@@ -27,8 +27,8 @@ class MediaRepository(
     fun observeTrashed(): Flow<List<MediaEntity>> = mediaDao.observeTrashed()
     fun observeByBucket(bucketId: Long): Flow<List<MediaEntity>> = mediaDao.observeByBucket(bucketId)
     fun observeAlbums(): Flow<List<AlbumSummaryRow>> = mediaDao.observeAlbums()
-    fun observeFaceIndexProgress(): Flow<IndexProgressRow> =
-        mediaDao.observeFaceIndexProgress(FaceEngine.MODEL_VERSION)
+    fun observeFaceIndexProgress(modelVersion: Int, includeVideos: Boolean): Flow<IndexProgressRow> =
+        mediaDao.observeFaceIndexProgress(modelVersion, includeVideos)
     fun observeMediaStoreChanges(): Flow<Unit> = scanner.observeMediaStoreChanges()
 
     suspend fun syncWithMediaStore() = withContext(Dispatchers.IO) {
@@ -39,7 +39,7 @@ class MediaRepository(
             val old = existingById[fresh.mediaStoreId]
             if (old == null) {
                 fresh.copy(
-                    faceScanStatus = if (fresh.isVideo) MediaEntity.STATUS_SKIPPED else MediaEntity.STATUS_PENDING
+                    faceScanStatus = MediaEntity.STATUS_PENDING
                 )
             } else {
                 val fileChanged = fresh.dateModifiedSec > old.scannedModifiedSec && old.scannedModifiedSec > 0L
@@ -58,7 +58,6 @@ class MediaRepository(
                     isTrashed = preservedTrashed,
                     trashedAtMs = if (preservedTrashed) (old.trashedAtMs ?: System.currentTimeMillis()) else null,
                     faceScanStatus = when {
-                        fresh.isVideo -> MediaEntity.STATUS_SKIPPED
                         fileChanged -> MediaEntity.STATUS_PENDING
                         else -> old.faceScanStatus
                     },

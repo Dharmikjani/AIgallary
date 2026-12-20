@@ -2,6 +2,9 @@ package com.djgallery.app.ai
 
 import ai.onnxruntime.OrtEnvironment
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import com.djgallery.app.data.local.EmbeddingCodec
@@ -12,6 +15,7 @@ import com.djgallery.app.data.local.MediaEntity
 import com.djgallery.app.data.local.PersonDao
 import com.djgallery.app.data.local.PersonEntity
 import com.djgallery.app.data.media.MediaRepository
+import com.djgallery.app.data.prefs.RecognizerProfile
 import com.djgallery.app.data.prefs.ScanSpeedMode
 import com.djgallery.app.data.prefs.StrictnessLevel
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +26,8 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 class FaceEngine(
     private val context: Context,
@@ -42,10 +48,16 @@ class FaceEngine(
     @Volatile
     private var embedder: EdgeFaceEmbedder? = null
 
-    suspend fun warmupModels(speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME) =
-        withContext(Dispatchers.Default) {
-            ensureModelsLoaded(speedMode)
-        }
+    @Volatile
+    private var loadedEmbedderKey: String? = null
+
+    suspend fun warmupModels(
+        speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
+        recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
+        enableFlipTta: Boolean = true
+    ) = withContext(Dispatchers.Default) {
+        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
+    }
 
     private fun ensureAssetCopiedToDisk(assetPath: String): File {
         val outFile = File(context.filesDir, assetPath)
@@ -84,84 +96,61 @@ class FaceEngine(
         return outFile
     }
 
-    private suspend fun ensureModelsLoaded(speedMode: ScanSpeedMode) {
-        val targetAsset = speedMode.modelAsset
-        if (detector != null && loadedDetectorAsset == targetAsset && embedder != null) return
+    private suspend fun ensureModelsLoaded(
+        speedMode: ScanSpeedMode,
+        recognizerProfile: RecognizerProfile,
+        enableFlipTta: Boolean
+    ) {
+        val targetDetAsset = speedMode.modelAsset
+        val targetEmbKey = "${recognizerProfile.modelAsset}:${recognizerProfile.useBgr}:$enableFlipTta"
+        if (detector != null && loadedDetectorAsset == targetDetAsset &&
+            embedder != null && loadedEmbedderKey == targetEmbKey
+        ) {
+            return
+        }
         loadMutex.withLock {
-            if (detector == null || loadedDetectorAsset != targetAsset) {
+            if (detector == null || loadedDetectorAsset != targetDetAsset) {
                 detector?.close()
                 detector = null
                 val t0 = SystemClock.elapsedRealtime()
-                val detFile = ensureAssetCopiedToDisk(targetAsset)
+                val detFile = ensureAssetCopiedToDisk(targetDetAsset)
                 detector = ScrfdDetector(ortEnv, detFile.absolutePath)
-                loadedDetectorAsset = targetAsset
-                Log.i(TAG, "Loaded $targetAsset (${detFile.length()} B) in ${SystemClock.elapsedRealtime() - t0}ms")
+                loadedDetectorAsset = targetDetAsset
+                Log.i(TAG, "Loaded $targetDetAsset (${detFile.length()} B) in ${SystemClock.elapsedRealtime() - t0}ms")
             }
-            if (embedder == null) {
+            if (embedder == null || loadedEmbedderKey != targetEmbKey) {
+                embedder?.close()
+                embedder = null
                 val t0 = SystemClock.elapsedRealtime()
-                val embFile = ensureAssetCopiedToDisk(EMBEDDER_ASSET)
+                val embFile = ensureAssetCopiedToDisk(recognizerProfile.modelAsset)
                 embedder = EdgeFaceEmbedder(
                     env = ortEnv,
                     modelPath = embFile.absolutePath,
-                    useBgr = EMBEDDER_USE_BGR,
-                    enableFlipTta = ENABLE_FLIP_TTA
+                    useBgr = recognizerProfile.useBgr,
+                    enableFlipTta = enableFlipTta
                 )
+                loadedEmbedderKey = targetEmbKey
                 Log.i(
                     TAG,
-                    "Loaded $EMBEDDER_ASSET (${embFile.length()} B, bgr=$EMBEDDER_USE_BGR, flipTta=$ENABLE_FLIP_TTA) in ${SystemClock.elapsedRealtime() - t0}ms"
+                    "Loaded ${recognizerProfile.modelAsset} (${embFile.length()} B, bgr=${recognizerProfile.useBgr}, flipTta=$enableFlipTta, v=${recognizerProfile.modelVersion}) in ${SystemClock.elapsedRealtime() - t0}ms"
                 )
             }
         }
     }
 
-    /**
-     * Detects and embeds all faces inside a single [media] item, saving them immediately to Room.
-     * Returns newly created faceIds ready for incremental clustering.
-     */
-    suspend fun processSingleMedia(
-        media: MediaEntity,
-        speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
-        skipClutter: Boolean = false
-    ): List<Long> = withContext(Dispatchers.Default) {
-        if (media.isVideo || media.isTrashed || (skipClutter && MediaRepository.isClutterItem(media))) {
-            mediaDao.updateFaceScanStatus(
-                media.mediaStoreId,
-                MediaEntity.STATUS_SKIPPED,
-                MODEL_VERSION,
-                media.dateModifiedSec
-            )
-            return@withContext emptyList()
-        }
-
-        val tDecode = SystemClock.elapsedRealtime()
-        val rgbImage = ImageDecoder.decodeScaledRgb(context, media.contentUri, maxDim = 1024)
-        if (rgbImage == null) {
-            Log.w(TAG, "Failed to decode media ${media.mediaStoreId} (${media.mimeType})")
-            mediaDao.updateFaceScanStatus(
-                media.mediaStoreId,
-                MediaEntity.STATUS_ERROR,
-                MODEL_VERSION,
-                media.dateModifiedSec
-            )
-            return@withContext emptyList()
-        }
-        val decodeMs = SystemClock.elapsedRealtime() - tDecode
-
-        ensureModelsLoaded(speedMode)
-        val det = detector!!
-        val emb = embedder!!
-
-        val tDet = SystemClock.elapsedRealtime()
+    private fun extractFacesFromFrame(
+        rgbImage: RgbImageBuffer,
+        mediaStoreId: Long,
+        modelVersion: Int,
+        det: ScrfdDetector,
+        emb: EdgeFaceEmbedder,
+        videoTimestampMs: Long?
+    ): List<Pair<FaceEntity, FloatArray>> {
         val detections = det.detect(rgbImage, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
-        val detMs = SystemClock.elapsedRealtime() - tDet
         val w = rgbImage.width.toFloat()
         val h = rgbImage.height.toFloat()
+        val results = ArrayList<Pair<FaceEntity, FloatArray>>(detections.size)
 
-        // Preserve manual user boxes if re-scanning
-        faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
-
-        val tEmb = SystemClock.elapsedRealtime()
-        val newFaces = ArrayList<FaceEntity>(detections.size)
         for (d in detections) {
             val boxW = d.right - d.left
             val boxH = d.bottom - d.top
@@ -179,50 +168,221 @@ class FaceEngine(
             val tinyBackground = min(boxW, boxH) < 28f && d.score < 0.58f
 
             val kp = d.keypoints
-            newFaces.add(
-                FaceEntity(
-                    mediaStoreId = media.mediaStoreId,
-                    leftNorm = (d.left / w).coerceIn(0f, 1f),
-                    topNorm = (d.top / h).coerceIn(0f, 1f),
-                    rightNorm = (d.right / w).coerceIn(0f, 1f),
-                    bottomNorm = (d.bottom / h).coerceIn(0f, 1f),
-                    leftEyeX = (kp[0].x / w).coerceIn(0f, 1f),
-                    leftEyeY = (kp[0].y / h).coerceIn(0f, 1f),
-                    rightEyeX = (kp[1].x / w).coerceIn(0f, 1f),
-                    rightEyeY = (kp[1].y / h).coerceIn(0f, 1f),
-                    noseX = (kp[2].x / w).coerceIn(0f, 1f),
-                    noseY = (kp[2].y / h).coerceIn(0f, 1f),
-                    mouthLeftX = (kp[3].x / w).coerceIn(0f, 1f),
-                    mouthLeftY = (kp[3].y / h).coerceIn(0f, 1f),
-                    mouthRightX = (kp[4].x / w).coerceIn(0f, 1f),
-                    mouthRightY = (kp[4].y / h).coerceIn(0f, 1f),
-                    detScore = d.score,
-                    qualityScore = quality,
-                    embedding = EmbeddingCodec.encode(vector),
-                    personId = null,
-                    assignmentSource = FaceEntity.SOURCE_AUTO,
-                    isManualBox = false,
-                    isIgnored = tinyBackground,
-                    modelVersion = MODEL_VERSION
-                )
+            val entity = FaceEntity(
+                mediaStoreId = mediaStoreId,
+                leftNorm = (d.left / w).coerceIn(0f, 1f),
+                topNorm = (d.top / h).coerceIn(0f, 1f),
+                rightNorm = (d.right / w).coerceIn(0f, 1f),
+                bottomNorm = (d.bottom / h).coerceIn(0f, 1f),
+                leftEyeX = (kp[0].x / w).coerceIn(0f, 1f),
+                leftEyeY = (kp[0].y / h).coerceIn(0f, 1f),
+                rightEyeX = (kp[1].x / w).coerceIn(0f, 1f),
+                rightEyeY = (kp[1].y / h).coerceIn(0f, 1f),
+                noseX = (kp[2].x / w).coerceIn(0f, 1f),
+                noseY = (kp[2].y / h).coerceIn(0f, 1f),
+                mouthLeftX = (kp[3].x / w).coerceIn(0f, 1f),
+                mouthLeftY = (kp[3].y / h).coerceIn(0f, 1f),
+                mouthRightX = (kp[4].x / w).coerceIn(0f, 1f),
+                mouthRightY = (kp[4].y / h).coerceIn(0f, 1f),
+                detScore = d.score,
+                qualityScore = quality,
+                embedding = EmbeddingCodec.encode(vector),
+                personId = null,
+                assignmentSource = FaceEntity.SOURCE_AUTO,
+                isManualBox = false,
+                isIgnored = tinyBackground,
+                modelVersion = modelVersion,
+                videoTimestampMs = videoTimestampMs
             )
+            results.add(entity to vector)
+        }
+        return results
+    }
+
+    private suspend fun processVideoMedia(
+        media: MediaEntity,
+        speedMode: ScanSpeedMode,
+        recognizerProfile: RecognizerProfile,
+        enableFlipTta: Boolean
+    ): List<Long> {
+        val modelVersion = recognizerProfile.modelVersion
+        val tStart = SystemClock.elapsedRealtime()
+        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
+        val det = detector!!
+        val emb = embedder!!
+
+        val retriever = MediaMetadataRetriever()
+        val rawFaces = ArrayList<Pair<FaceEntity, FloatArray>>()
+        try {
+            retriever.setDataSource(context, Uri.parse(media.contentUri))
+            val durationMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L)
+                ?: media.durationMs.coerceAtLeast(0L)
+
+            val timestampsMs = computeVideoKeyframeTimestamps(durationMs, MAX_VIDEO_KEYFRAMES)
+            for (tsMs in timestampsMs) {
+                var frame: Bitmap? = null
+                var scaled: Bitmap? = null
+                try {
+                    val timeUs = tsMs * 1000L
+                    frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    if (frame == null) continue
+
+                    val maxSide = max(frame.width, frame.height)
+                    val target = if (maxSide > 1024) {
+                        val scale = 1024f / maxSide.toFloat()
+                        val nw = (frame.width * scale).roundToInt().coerceAtLeast(1)
+                        val nh = (frame.height * scale).roundToInt().coerceAtLeast(1)
+                        scaled = Bitmap.createScaledBitmap(frame, nw, nh, true)
+                        scaled
+                    } else {
+                        frame
+                    }
+                    val pixels = IntArray(target.width * target.height)
+                    target.getPixels(pixels, 0, target.width, 0, 0, target.width, target.height)
+                    val rgb = RgbImageBuffer(target.width, target.height, pixels)
+
+                    rawFaces.addAll(
+                        extractFacesFromFrame(
+                            rgbImage = rgb,
+                            mediaStoreId = media.mediaStoreId,
+                            modelVersion = modelVersion,
+                            det = det,
+                            emb = emb,
+                            videoTimestampMs = tsMs
+                        )
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Video frame failed media=${media.mediaStoreId} ts=${tsMs}ms: ${t.message}")
+                } finally {
+                    if (scaled != null && scaled !== frame && !scaled.isRecycled) {
+                        scaled.recycle()
+                    }
+                    if (frame != null && !frame.isRecycled) {
+                        frame.recycle()
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to open video ${media.mediaStoreId}: ${t.message}")
+            mediaDao.updateFaceScanStatus(
+                media.mediaStoreId,
+                MediaEntity.STATUS_ERROR,
+                modelVersion,
+                media.dateModifiedSec
+            )
+            return emptyList()
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
         }
 
+        val deduped = deduplicateVideoFaces(rawFaces, VIDEO_DEDUP_SIM)
+        faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
+        val insertedIds = if (deduped.isNotEmpty()) {
+            faceDao.insertFaces(deduped)
+        } else {
+            emptyList()
+        }
+        Log.i(
+            TAG,
+            "video=${media.mediaStoreId} raw=${rawFaces.size} deduped=${insertedIds.size} v=$modelVersion elapsed=${SystemClock.elapsedRealtime() - tStart}ms"
+        )
+        mediaDao.updateFaceScanStatus(
+            media.mediaStoreId,
+            MediaEntity.STATUS_SCANNED,
+            modelVersion,
+            media.dateModifiedSec
+        )
+        return insertedIds
+    }
+
+    /**
+     * Detects and embeds all faces inside a single [media] item, saving them immediately to Room.
+     * Returns newly created faceIds ready for incremental clustering.
+     */
+    suspend fun processSingleMedia(
+        media: MediaEntity,
+        speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
+        recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
+        enableFlipTta: Boolean = true,
+        skipClutter: Boolean = false,
+        includeVideos: Boolean = false
+    ): List<Long> = withContext(Dispatchers.Default) {
+        val modelVersion = recognizerProfile.modelVersion
+        if (media.isTrashed || (skipClutter && MediaRepository.isClutterItem(media))) {
+            mediaDao.updateFaceScanStatus(
+                media.mediaStoreId,
+                MediaEntity.STATUS_SKIPPED,
+                modelVersion,
+                media.dateModifiedSec
+            )
+            return@withContext emptyList()
+        }
+        if (media.isVideo) {
+            if (!includeVideos) {
+                mediaDao.updateFaceScanStatus(
+                    media.mediaStoreId,
+                    MediaEntity.STATUS_SKIPPED,
+                    modelVersion,
+                    media.dateModifiedSec
+                )
+                return@withContext emptyList()
+            }
+            return@withContext processVideoMedia(media, speedMode, recognizerProfile, enableFlipTta)
+        }
+
+        val tDecode = SystemClock.elapsedRealtime()
+        val rgbImage = ImageDecoder.decodeScaledRgb(context, media.contentUri, maxDim = 1024)
+        if (rgbImage == null) {
+            Log.w(TAG, "Failed to decode media ${media.mediaStoreId} (${media.mimeType})")
+            mediaDao.updateFaceScanStatus(
+                media.mediaStoreId,
+                MediaEntity.STATUS_ERROR,
+                modelVersion,
+                media.dateModifiedSec
+            )
+            return@withContext emptyList()
+        }
+        val decodeMs = SystemClock.elapsedRealtime() - tDecode
+
+        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
+        val det = detector!!
+        val emb = embedder!!
+
+        // Preserve manual user boxes if re-scanning
+        faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
+
+        val tWork = SystemClock.elapsedRealtime()
+        val extracted = extractFacesFromFrame(
+            rgbImage = rgbImage,
+            mediaStoreId = media.mediaStoreId,
+            modelVersion = modelVersion,
+            det = det,
+            emb = emb,
+            videoTimestampMs = null
+        )
+        val newFaces = extracted.map { it.first }
         val insertedIds = if (newFaces.isNotEmpty()) {
             faceDao.insertFaces(newFaces)
         } else {
             emptyList()
         }
-        val embMs = SystemClock.elapsedRealtime() - tEmb
+        val workMs = SystemClock.elapsedRealtime() - tWork
         Log.i(
             TAG,
-            "media=${media.mediaStoreId} (${rgbImage.width}x${rgbImage.height}) faces=${insertedIds.size} decode=${decodeMs}ms det=${detMs}ms emb=${embMs}ms"
+            "media=${media.mediaStoreId} (${rgbImage.width}x${rgbImage.height}) faces=${insertedIds.size} v=$modelVersion decode=${decodeMs}ms work=${workMs}ms"
         )
 
         mediaDao.updateFaceScanStatus(
             media.mediaStoreId,
             MediaEntity.STATUS_SCANNED,
-            MODEL_VERSION,
+            modelVersion,
             media.dateModifiedSec
         )
         return@withContext insertedIds
@@ -237,11 +397,13 @@ class FaceEngine(
         targetPersonId: Long?,
         newPersonName: String?,
         strictness: StrictnessLevel,
-        speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME
+        speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
+        recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
+        enableFlipTta: Boolean = true
     ): Long? = withContext(Dispatchers.Default) {
         val rgbImage = ImageDecoder.decodeScaledRgb(context, media.contentUri, maxDim = 1024)
             ?: return@withContext null
-        ensureModelsLoaded(speedMode)
+        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
         val emb = embedder!!
 
         val l = min(leftNorm, rightNorm).coerceIn(0f, 1f)
@@ -286,10 +448,10 @@ class FaceEngine(
                 assignmentSource = FaceEntity.SOURCE_MANUAL_TAG,
                 isManualBox = true,
                 isIgnored = false,
-                modelVersion = MODEL_VERSION
+                modelVersion = recognizerProfile.modelVersion
             )
         )
-        clusteringManager.reclusterAll(strictness)
+        clusteringManager.reclusterAll(strictness, recognizerProfile.modelVersion)
         faceId
     }
 
@@ -300,5 +462,46 @@ class FaceEngine(
         const val EMBEDDER_ASSET = "models/adaface_ir_101.onnx"
         const val EMBEDDER_USE_BGR = true
         const val ENABLE_FLIP_TTA = true
+        const val MAX_VIDEO_KEYFRAMES = 6
+        const val VIDEO_DEDUP_SIM = 0.62f
+
+        /**
+         * Returns up to [maxFrames] keyframe timestamps evenly distributed across [8%, 92%]
+         * of the video duration, matching web/ai_engine.py.
+         */
+        fun computeVideoKeyframeTimestamps(
+            durationMs: Long,
+            maxFrames: Int = MAX_VIDEO_KEYFRAMES
+        ): List<Long> {
+            if (durationMs <= 0L) return listOf(0L)
+            val n = maxFrames.coerceAtLeast(1)
+            if (n == 1) return listOf(durationMs / 2L)
+            val start = durationMs * 0.08
+            val end = durationMs * 0.92
+            return (0 until n).map { i ->
+                (start + (end - start) * i / (n - 1)).roundToLong().coerceIn(0L, durationMs)
+            }.distinct()
+        }
+
+        /**
+         * Deduplicates same-person detections across video keyframes by cosine similarity,
+         * keeping the highest quality face for each person.
+         */
+        fun deduplicateVideoFaces(
+            facesWithVectors: List<Pair<FaceEntity, FloatArray>>,
+            simThreshold: Float = VIDEO_DEDUP_SIM
+        ): List<FaceEntity> {
+            val sorted = facesWithVectors.sortedByDescending { it.first.qualityScore }
+            val kept = ArrayList<Pair<FaceEntity, FloatArray>>()
+            for (cand in sorted) {
+                val isDup = kept.any {
+                    EdgeFaceEmbedder.cosineSimilarity(cand.second, it.second) >= simThreshold
+                }
+                if (!isDup) {
+                    kept.add(cand)
+                }
+            }
+            return kept.map { it.first }
+        }
     }
 }

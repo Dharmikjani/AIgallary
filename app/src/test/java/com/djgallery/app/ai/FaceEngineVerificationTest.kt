@@ -347,6 +347,59 @@ class FaceEngineVerificationTest {
         )
     }
 
+    @Test
+    fun `fast w600k_mbf recognizer loads via disk path and video helpers deduplicate highest quality`() {
+        val env = OrtEnvironment.getEnvironment()
+        val fastEmbFile = resolveAssetModel("models/w600k_mbf.onnx")
+        EdgeFaceEmbedder(
+            env = env,
+            modelPath = fastEmbFile.absolutePath,
+            useBgr = false,
+            enableFlipTta = true
+        ).use { embedder ->
+            val syntheticCrop = RgbImageBuffer(112, 112, IntArray(112 * 112) { idx ->
+                val x = idx % 112
+                val y = idx / 112
+                (0xFF shl 24) or ((x * 2).coerceIn(0, 255) shl 16) or ((y * 2).coerceIn(0, 255) shl 8) or ((x + y).coerceIn(0, 255))
+            })
+            val vec = embedder.embed(syntheticCrop)
+            assertEquals(512, vec.size)
+            var normSq = 0.0
+            for (v in vec) normSq += v * v
+            assertEquals(1.0, sqrt(normSq), 1e-3)
+        }
+
+        val ts = FaceEngine.computeVideoKeyframeTimestamps(10_000L, maxFrames = 6)
+        assertEquals(6, ts.size)
+        assertTrue(ts.first() in 700L..900L)
+        assertTrue(ts.last() in 9100L..9300L)
+        assertEquals(listOf(0L), FaceEngine.computeVideoKeyframeTimestamps(0L))
+
+        val baseFace = com.djgallery.app.data.local.FaceEntity(
+            mediaStoreId = 1L,
+            leftNorm = 0.1f, topNorm = 0.1f, rightNorm = 0.3f, bottomNorm = 0.3f,
+            leftEyeX = 0.15f, leftEyeY = 0.15f, rightEyeX = 0.25f, rightEyeY = 0.15f,
+            noseX = 0.2f, noseY = 0.2f, mouthLeftX = 0.16f, mouthLeftY = 0.25f,
+            mouthRightX = 0.24f, mouthRightY = 0.25f,
+            detScore = 0.9f, qualityScore = 0.5f, embedding = null,
+            modelVersion = 3, videoTimestampMs = 1000L
+        )
+        val vecA1 = unitBasis(512, 0)
+        val vecA2 = unitMix(512, 0, 1, 0.95f) // same person (> 0.62)
+        val vecB = unitBasis(512, 2)           // different person
+
+        val deduped = FaceEngine.deduplicateVideoFaces(
+            listOf(
+                baseFace.copy(faceId = 1, qualityScore = 0.45f, videoTimestampMs = 1000L) to vecA1,
+                baseFace.copy(faceId = 2, qualityScore = 0.88f, videoTimestampMs = 3000L) to vecA2,
+                baseFace.copy(faceId = 3, qualityScore = 0.72f, videoTimestampMs = 5000L) to vecB
+            )
+        )
+        assertEquals(2, deduped.size)
+        assertTrue(deduped.any { it.faceId == 2L && it.videoTimestampMs == 3000L })
+        assertTrue(deduped.any { it.faceId == 3L && it.videoTimestampMs == 5000L })
+    }
+
     private fun unitBasis(dim: Int, index: Int): FloatArray = FloatArray(dim).apply { this[index] = 1f }
 
     private fun unitMix(dim: Int, i1: Int, i2: Int, w1: Float): FloatArray {
