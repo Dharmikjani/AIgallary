@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from ai_engine import FaceEngine, load_image_bgr
+from ai_engine import FaceEngine, load_image_bgr, load_image_bgr
 from cleanup import compute_dhash, compute_sharpness, group_near_duplicates
 from clusterer import (
     assign_new_faces_incremental,
@@ -195,12 +195,7 @@ class ScanController:
                                     (dur_ms, vw, vh, dhash, sharp, media_id),
                                 )
                         else:
-                            img_bgr, extracted = engine.process_image_file(
-                                path,
-                                model_mode=det_mode,
-                                recognizer_profile=prof_key,
-                                enable_flip_tta=flip_tta,
-                            )
+                            img_bgr = load_image_bgr(path, max_dim=1024)
                             if img_bgr is None:
                                 conn.execute(
                                     "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
@@ -216,6 +211,76 @@ class ScanController:
                             conn.execute(
                                 "UPDATE media_items SET width=?, height=?, dhash=?, sharpness=? WHERE media_id=?",
                                 (w, h, dhash, sharp, media_id),
+                            )
+
+                            # Exact duplicate skip: reuse existing faces/embeddings from an identical scanned image
+                            dup_row = None
+                            if dhash != 0:
+                                dup_row = conn.execute(
+                                    """
+                                    SELECT media_id, width, height FROM media_items
+                                    WHERE face_scan_status = 1
+                                      AND face_scan_model_version = ?
+                                      AND is_video = 0
+                                      AND dhash = ?
+                                      AND media_id != ?
+                                    LIMIT 1
+                                    """,
+                                    (model_ver, dhash, media_id),
+                                ).fetchone()
+
+                            if dup_row is not None and abs((w / max(1, h)) - (int(dup_row["width"] or w) / max(1, int(dup_row["height"] or h)))) < 0.02:
+                                src_faces = conn.execute(
+                                    "SELECT * FROM faces WHERE media_id = ? AND model_version = ? AND is_ignored = 0",
+                                    (int(dup_row["media_id"]), model_ver),
+                                ).fetchall()
+                                for sf in src_faces:
+                                    cur = conn.execute(
+                                        """
+                                        INSERT INTO faces (
+                                            media_id, left_norm, top_norm, right_norm, bottom_norm,
+                                            det_score, quality_score, embedding, person_id,
+                                            assignment_source, is_ignored, model_version, video_timestamp_ms
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)
+                                        """,
+                                        (
+                                            media_id,
+                                            sf["left_norm"], sf["top_norm"], sf["right_norm"], sf["bottom_norm"],
+                                            sf["det_score"], sf["quality_score"], sf["embedding"], model_ver,
+                                        ),
+                                    )
+                                    new_fid = int(cur.lastrowid)
+                                    src_crop = FACE_CROPS_DIR / f"{sf['face_id']}.jpg"
+                                    if src_crop.is_file():
+                                        try:
+                                            import shutil
+                                            shutil.copy2(src_crop, FACE_CROPS_DIR / f"{new_fid}.jpg")
+                                        except Exception:
+                                            pass
+                                    batch_new_ids.append(new_fid)
+                                    total_new_faces += 1
+                                conn.execute(
+                                    "UPDATE media_items SET face_scan_status = 1, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                    (model_ver, mtime, media_id),
+                                )
+                                conn.commit()
+                                processed += 1
+                                elapsed = max(0.5, time.monotonic() - start_t)
+                                pps = processed / elapsed
+                                rem = max(0, pending_count - 1)
+                                with self._lock:
+                                    self.processed = processed
+                                    self.faces_found = total_new_faces
+                                    self.photos_per_sec = pps
+                                    self.eta_text = _format_eta(rem, pps)
+                                    self.message = f"Skipped dup {row['file_name']}"
+                                continue
+
+                            extracted = engine.process_frame(
+                                img_bgr,
+                                model_mode=det_mode,
+                                recognizer_profile=prof_key,
+                                enable_flip_tta=flip_tta,
                             )
 
                         for f in extracted:

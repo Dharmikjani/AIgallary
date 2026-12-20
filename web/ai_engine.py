@@ -66,10 +66,37 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b))
 
 
+def preferred_ort_providers() -> List[str]:
+    """Use DirectML GPU provider when installed (Windows), safely falling back to CPU."""
+    available = set(ort.get_available_providers())
+    if "DmlExecutionProvider" in available:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
+def _gray_thumb_32(img_bgr: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def _dynamic_video_keyframes(duration_ms: int, max_frames: int = MAX_VIDEO_KEYFRAMES) -> int:
+    if duration_ms <= 0:
+        return 1
+    if duration_ms < 4000:
+        return min(max_frames, 3)
+    if duration_ms < 10000:
+        return min(max_frames, 4)
+    return max_frames
+
+
 def load_image_bgr(path: str, max_dim: int = 1024) -> Optional[np.ndarray]:
-    """EXIF-safe image loader returning BGR uint8 ndarray downscaled to max_dim."""
+    """EXIF-safe image loader returning BGR uint8 ndarray downscaled to max_dim (with JPEG draft fast decode)."""
     try:
         with Image.open(path) as img:
+            try:
+                img.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
             img = ImageOps.exif_transpose(img)
             img = img.convert("RGB")
             w, h = img.size
@@ -127,12 +154,24 @@ def padded_face_crop(img_bgr: np.ndarray, left: float, top: float, right: float,
     return cv2.resize(crop, (out_size, out_size), interpolation=cv2.INTER_AREA if crop.shape[0] > out_size else cv2.INTER_LINEAR)
 
 
-def compute_quality_score(aligned_bgr: np.ndarray, bw: float, bh: float, det_score: float, kps: np.ndarray) -> float:
+def compute_laplacian_var(aligned_bgr: np.ndarray) -> float:
+    gray = cv2.cvtColor(aligned_bgr[16:96, 16:96], cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
+
+
+def compute_quality_score(
+    aligned_bgr: np.ndarray,
+    bw: float,
+    bh: float,
+    det_score: float,
+    kps: np.ndarray,
+    lap_var: Optional[float] = None,
+) -> float:
     min_dim = min(bw, bh)
     size_score = max(0.0, min(1.0, (min_dim - 20.0) / 76.0))
 
-    gray = cv2.cvtColor(aligned_bgr[16:96, 16:96], cv2.COLOR_BGR2GRAY)
-    lap_var = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+    if lap_var is None:
+        lap_var = compute_laplacian_var(aligned_bgr)
     sharpness_score = max(0.0, min(1.0, lap_var / 400.0))
 
     le, re, nose = kps[0], kps[1], kps[2]
@@ -156,8 +195,13 @@ class ScrfdDetector:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, min(4, num_threads))
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        providers = preferred_ort_providers()
+        try:
+            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+        except Exception:
+            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
+        self.active_provider = self.session.get_providers()[0]
 
     def detect(self, img_bgr: np.ndarray, score_thresh: float = 0.45, nms_thresh: float = 0.40) -> List[DetectedFace]:
         h, w = img_bgr.shape[:2]
@@ -258,8 +302,13 @@ class AdaFaceEmbedder:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, min(4, num_threads))
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        providers = preferred_ort_providers()
+        try:
+            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+        except Exception:
+            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
+        self.active_provider = self.session.get_providers()[0]
         self.use_bgr = use_bgr
         self.enable_flip_tta = enable_flip_tta
 
@@ -328,10 +377,18 @@ class FaceEngine:
         for d in dets:
             bw = d.right - d.left
             bh = d.bottom - d.top
+            min_dim = min(bw, bh)
             if bw < 22.0 or bh < 22.0:
                 continue
+            # Drop tiny low-confidence background faces BEFORE alignment/embedding to save CPU
+            if min_dim < 28.0 and d.score < 0.58:
+                continue
             aligned = align_face_112(img_bgr, d.keypoints)
-            quality = compute_quality_score(aligned, bw, bh, d.score, d.keypoints)
+            lap_var = compute_laplacian_var(aligned)
+            # Drop extreme smeared/unrecognizable blobs before expensive embedding
+            if lap_var < 12.0 and min_dim < 42.0:
+                continue
+            quality = compute_quality_score(aligned, bw, bh, d.score, d.keypoints, lap_var=lap_var)
             emb = self._embedder.embed(aligned)
             crop = padded_face_crop(img_bgr, d.left, d.top, d.right, d.bottom)
             results.append(
@@ -389,7 +446,8 @@ class FaceEngine:
             if frame_count <= 0:
                 sample_indices = [0]
             else:
-                n = min(max_frames, max(1, frame_count))
+                target_max = _dynamic_video_keyframes(duration_ms, max_frames)
+                n = min(target_max, max(1, frame_count))
                 if n == 1:
                     sample_indices = [frame_count // 2]
                 else:
@@ -402,6 +460,7 @@ class FaceEngine:
 
             thumb_bgr: Optional[np.ndarray] = None
             raw_faces: List[ExtractedFace] = []
+            last_processed_thumb: Optional[np.ndarray] = None
             for idx in sample_indices:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
                 ok, frame = cap.read()
@@ -413,6 +472,13 @@ class FaceEngine:
                     frame = cv2.resize(frame, (max(1, int(round(w * sc))), max(1, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
                 if thumb_bgr is None:
                     thumb_bgr = frame.copy()
+                # Smart keyframe skip: avoid running SCRFD + embedder on near-identical still shots
+                curr_thumb = _gray_thumb_32(frame)
+                if last_processed_thumb is not None:
+                    mean_diff = float(np.mean(cv2.absdiff(curr_thumb, last_processed_thumb)))
+                    if mean_diff < 6.0:
+                        continue
+                last_processed_thumb = curr_thumb
                 ts_ms = int((idx / fps) * 1000) if fps > 0 else 0
                 raw_faces.extend(
                     self.process_frame(

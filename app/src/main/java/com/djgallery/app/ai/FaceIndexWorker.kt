@@ -18,6 +18,7 @@ import androidx.work.WorkerParameters
 import com.djgallery.app.DJGalleryApplication
 import com.djgallery.app.data.local.MediaEntity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 
 class FaceIndexWorker(
     appContext: Context,
@@ -107,6 +108,10 @@ class FaceIndexWorker(
                             setForeground(createForegroundInfo(totalProcessed))
                         } catch (_: Throwable) {
                         }
+                    }
+                    val cooldownMs = getThermalCooldownMs(applicationContext)
+                    if (cooldownMs > 0L) {
+                        delay(cooldownMs)
                     }
                 }
 

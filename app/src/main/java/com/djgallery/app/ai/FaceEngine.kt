@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -154,18 +155,25 @@ class FaceEngine(
         for (d in detections) {
             val boxW = d.right - d.left
             val boxH = d.bottom - d.top
+            val minDim = min(boxW, boxH)
             if (boxW < 22f || boxH < 22f) continue
+            // Drop tiny low-confidence background faces BEFORE alignment/embedding to save CPU
+            if (minDim < 28f && d.score < 0.58f) continue
 
             val aligned = FaceAligner.alignFace(rgbImage, d.keypoints)
+            val sharpness = FaceAligner.computeLaplacianSharpness(aligned)
+            // Drop extreme smeared/unrecognizable blobs before expensive embedding (variance < 12 / 400)
+            if (sharpness < 0.03f && minDim < 42f) continue
+
             val quality = FaceAligner.computeQualityScore(
                 alignedFace = aligned,
                 faceWidthPx = boxW,
                 faceHeightPx = boxH,
                 detScore = d.score,
-                keypointsPx = d.keypoints
+                keypointsPx = d.keypoints,
+                precomputedSharpness = sharpness
             )
             val vector = emb.embed(aligned)
-            val tinyBackground = min(boxW, boxH) < 28f && d.score < 0.58f
 
             val kp = d.keypoints
             val entity = FaceEntity(
@@ -190,7 +198,7 @@ class FaceEngine(
                 personId = null,
                 assignmentSource = FaceEntity.SOURCE_AUTO,
                 isManualBox = false,
-                isIgnored = tinyBackground,
+                isIgnored = false,
                 modelVersion = modelVersion,
                 videoTimestampMs = videoTimestampMs
             )
@@ -222,6 +230,7 @@ class FaceEngine(
                 ?: media.durationMs.coerceAtLeast(0L)
 
             val timestampsMs = computeVideoKeyframeTimestamps(durationMs, MAX_VIDEO_KEYFRAMES)
+            var lastProcessedThumb: FloatArray? = null
             for (tsMs in timestampsMs) {
                 var frame: Bitmap? = null
                 var scaled: Bitmap? = null
@@ -244,6 +253,14 @@ class FaceEngine(
                     val pixels = IntArray(target.width * target.height)
                     target.getPixels(pixels, 0, target.width, 0, 0, target.width, target.height)
                     val rgb = RgbImageBuffer(target.width, target.height, pixels)
+
+                    // Smart keyframe skip: avoid running SCRFD + embedder on near-identical still shots
+                    val currThumb = computeGrayThumb32(rgb)
+                    val prev = lastProcessedThumb
+                    if (prev != null && computeFrameDiff(prev, currThumb) < VIDEO_STATIC_DIFF_THRESHOLD) {
+                        continue
+                    }
+                    lastProcessedThumb = currThumb
 
                     rawFaces.addAll(
                         extractFacesFromFrame(
@@ -350,6 +367,45 @@ class FaceEngine(
             return@withContext emptyList()
         }
         val decodeMs = SystemClock.elapsedRealtime() - tDecode
+
+        // Exact duplicate skip: reuse existing faces/embeddings from an identical scanned photo
+        val dHash = PerceptualHash.computeDHash(rgbImage)
+        mediaDao.updateDHash(media.mediaStoreId, dHash)
+        if (dHash != 0L) {
+            val dup = mediaDao.findExactDuplicateScanned(dHash, modelVersion, media.mediaStoreId)
+            if (dup != null) {
+                val currAspect = rgbImage.width.toFloat() / max(1, rgbImage.height).toFloat()
+                val dupAspect = if (dup.width > 0 && dup.height > 0) {
+                    dup.width.toFloat() / dup.height.toFloat()
+                } else {
+                    currAspect
+                }
+                if (abs(currAspect - dupAspect) < 0.02f) {
+                    faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
+                    val cloned = faceDao.getFacesForMedia(dup.mediaStoreId)
+                        .filter { it.modelVersion == modelVersion && !it.isIgnored }
+                        .map { sf ->
+                            sf.copy(
+                                faceId = 0L,
+                                mediaStoreId = media.mediaStoreId,
+                                personId = null,
+                                assignmentSource = FaceEntity.SOURCE_AUTO,
+                                isManualBox = false,
+                                videoTimestampMs = null
+                            )
+                        }
+                    val clonedIds = if (cloned.isNotEmpty()) faceDao.insertFaces(cloned) else emptyList()
+                    Log.i(TAG, "media=${media.mediaStoreId} exact dup of ${dup.mediaStoreId} cloned=${clonedIds.size} faces v=$modelVersion")
+                    mediaDao.updateFaceScanStatus(
+                        media.mediaStoreId,
+                        MediaEntity.STATUS_SCANNED,
+                        modelVersion,
+                        media.dateModifiedSec
+                    )
+                    return@withContext clonedIds
+                }
+            }
+        }
 
         ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
         val det = detector!!
@@ -464,23 +520,60 @@ class FaceEngine(
         const val ENABLE_FLIP_TTA = true
         const val MAX_VIDEO_KEYFRAMES = 6
         const val VIDEO_DEDUP_SIM = 0.62f
+        const val VIDEO_STATIC_DIFF_THRESHOLD = 6.0f
 
         /**
          * Returns up to [maxFrames] keyframe timestamps evenly distributed across [8%, 92%]
-         * of the video duration, matching web/ai_engine.py.
+         * of the video duration, using fewer frames for short clips to save CPU.
          */
         fun computeVideoKeyframeTimestamps(
             durationMs: Long,
             maxFrames: Int = MAX_VIDEO_KEYFRAMES
         ): List<Long> {
             if (durationMs <= 0L) return listOf(0L)
-            val n = maxFrames.coerceAtLeast(1)
+            val dynamicCap = when {
+                durationMs < 4_000L -> min(maxFrames, 3)
+                durationMs < 10_000L -> min(maxFrames, 4)
+                else -> maxFrames
+            }
+            val n = dynamicCap.coerceAtLeast(1)
             if (n == 1) return listOf(durationMs / 2L)
             val start = durationMs * 0.08
             val end = durationMs * 0.92
             return (0 until n).map { i ->
                 (start + (end - start) * i / (n - 1)).roundToLong().coerceIn(0L, durationMs)
             }.distinct()
+        }
+
+        internal fun computeGrayThumb32(image: RgbImageBuffer): FloatArray {
+            val size = 32
+            val out = FloatArray(size * size)
+            val w = image.width
+            val h = image.height
+            val pixels = image.argbPixels
+            for (y in 0 until size) {
+                val sy = (y * h / size).coerceIn(0, h - 1)
+                val row = sy * w
+                for (x in 0 until size) {
+                    val sx = (x * w / size).coerceIn(0, w - 1)
+                    val p = pixels[row + sx]
+                    val r = (p ushr 16) and 0xFF
+                    val g = (p ushr 8) and 0xFF
+                    val b = p and 0xFF
+                    out[y * size + x] = 0.299f * r + 0.587f * g + 0.114f * b
+                }
+            }
+            return out
+        }
+
+        internal fun computeFrameDiff(prev: FloatArray, curr: FloatArray): Float {
+            val n = min(prev.size, curr.size)
+            if (n == 0) return Float.MAX_VALUE
+            var sum = 0f
+            for (i in 0 until n) {
+                sum += abs(curr[i] - prev[i])
+            }
+            return sum / n.toFloat()
         }
 
         /**

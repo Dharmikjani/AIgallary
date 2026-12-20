@@ -29,7 +29,7 @@ class EdgeFaceEmbedder(
         enableFlipTta: Boolean = false
     ) : this(
         env = env,
-        session = env.createSession(modelBytes, defaultOptions()),
+        session = OnnxSessionConfig.createSession(env, modelBytes),
         useBgr = useBgr,
         enableFlipTta = enableFlipTta
     )
@@ -41,7 +41,7 @@ class EdgeFaceEmbedder(
         enableFlipTta: Boolean = true
     ) : this(
         env = env,
-        session = env.createSession(modelPath, defaultOptions()),
+        session = OnnxSessionConfig.createSession(env, modelPath),
         useBgr = useBgr,
         enableFlipTta = enableFlipTta
     )
@@ -103,11 +103,6 @@ class EdgeFaceEmbedder(
     }
 
     companion object {
-        private fun defaultOptions(): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 4))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        }
-
         fun l2Normalize(vec: FloatArray): FloatArray {
             var sumSq = 0.0
             for (v in vec) sumSq += v * v

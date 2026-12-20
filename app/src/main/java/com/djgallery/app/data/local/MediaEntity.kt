@@ -34,7 +34,8 @@ data class MediaEntity(
     val trashedAtMs: Long? = null,
     val faceScanStatus: Int = STATUS_PENDING,
     val faceScanModelVersion: Int = 0,
-    val scannedModifiedSec: Long = 0L
+    val scannedModifiedSec: Long = 0L,
+    val dHash: Long? = null
 ) {
     companion object {
         const val STATUS_PENDING = 0

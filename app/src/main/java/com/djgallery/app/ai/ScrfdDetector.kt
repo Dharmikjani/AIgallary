@@ -25,7 +25,7 @@ class ScrfdDetector(
         modelBytes: ByteArray
     ) : this(
         env = env,
-        session = env.createSession(modelBytes, defaultOptions())
+        session = OnnxSessionConfig.createSession(env, modelBytes)
     )
 
     constructor(
@@ -33,7 +33,7 @@ class ScrfdDetector(
         modelPath: String
     ) : this(
         env = env,
-        session = env.createSession(modelPath, defaultOptions())
+        session = OnnxSessionConfig.createSession(env, modelPath)
     )
 
     fun detect(
@@ -205,10 +205,5 @@ class ScrfdDetector(
         const val INPUT_SIZE = 640
         private const val NUM_ANCHORS = 2
         private val STRIDES = intArrayOf(8, 16, 32)
-
-        private fun defaultOptions(): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 4))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        }
     }
 }

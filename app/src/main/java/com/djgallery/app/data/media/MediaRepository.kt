@@ -62,7 +62,8 @@ class MediaRepository(
                         else -> old.faceScanStatus
                     },
                     faceScanModelVersion = if (fileChanged) 0 else old.faceScanModelVersion,
-                    scannedModifiedSec = if (fileChanged) 0L else old.scannedModifiedSec
+                    scannedModifiedSec = if (fileChanged) 0L else old.scannedModifiedSec,
+                    dHash = if (fileChanged) null else old.dHash
                 )
             }
         }

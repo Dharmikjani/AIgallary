@@ -373,7 +373,11 @@ class FaceEngineVerificationTest {
         assertEquals(6, ts.size)
         assertTrue(ts.first() in 700L..900L)
         assertTrue(ts.last() in 9100L..9300L)
+        assertEquals(4, FaceEngine.computeVideoKeyframeTimestamps(8_000L, maxFrames = 6).size)
+        assertEquals(3, FaceEngine.computeVideoKeyframeTimestamps(3_000L, maxFrames = 6).size)
         assertEquals(listOf(0L), FaceEngine.computeVideoKeyframeTimestamps(0L))
+        assertEquals(0f, FaceEngine.computeFrameDiff(FloatArray(16) { 10f }, FloatArray(16) { 10f }), 1e-4f)
+        assertTrue(FaceEngine.computeFrameDiff(FloatArray(16) { 10f }, FloatArray(16) { 30f }) > FaceEngine.VIDEO_STATIC_DIFF_THRESHOLD)
 
         val baseFace = com.djgallery.app.data.local.FaceEntity(
             mediaStoreId = 1L,

@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.djgallery.app.data.local.MediaDao
@@ -14,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -134,6 +137,14 @@ class FaceScanCoordinator(
                             }
                             FaceScanForegroundService.updateNotification(context, notifText)
                         }
+
+                        // Thermal throttling: cool down automatically if the phone warms up
+                        val cooldownMs = getThermalCooldownMs(context)
+                        if (cooldownMs > 0L) {
+                            _statusMessage.value = "Cooling down device..."
+                            delay(cooldownMs)
+                            _statusMessage.value = "Scanning media..."
+                        }
                     }
 
                     if (batchNewFaces.isNotEmpty()) {
@@ -201,5 +212,16 @@ class FaceScanCoordinator(
     private companion object {
         const val TAG = "FaceScanCoordinator"
         const val BATCH_SIZE = 10
+    }
+}
+
+internal fun getThermalCooldownMs(context: Context): Long {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0L
+    val pm = context.getSystemService(PowerManager::class.java) ?: return 0L
+    return when {
+        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> 4000L
+        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 1500L
+        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE -> 400L
+        else -> 0L
     }
 }

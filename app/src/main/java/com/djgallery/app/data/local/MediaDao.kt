@@ -150,6 +150,26 @@ interface MediaDao {
     )
     suspend fun countPendingImages(modelVersion: Int, includeVideos: Boolean): Int
 
+    @Query("UPDATE media_items SET dHash = :dHash WHERE mediaStoreId = :mediaStoreId")
+    suspend fun updateDHash(mediaStoreId: Long, dHash: Long)
+
+    @Query(
+        """
+        SELECT * FROM media_items
+        WHERE faceScanStatus = 1
+          AND faceScanModelVersion = :modelVersion
+          AND isVideo = 0
+          AND dHash = :dHash
+          AND mediaStoreId != :excludeMediaStoreId
+        LIMIT 1
+        """
+    )
+    suspend fun findExactDuplicateScanned(
+        dHash: Long,
+        modelVersion: Int,
+        excludeMediaStoreId: Long
+    ): MediaEntity?
+
     @Query("UPDATE media_items SET faceScanStatus = 0, faceScanModelVersion = 0 WHERE isTrashed = 0")
     suspend fun resetAllFaceScans()
 }

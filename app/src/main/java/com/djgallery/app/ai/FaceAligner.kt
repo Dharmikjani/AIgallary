@@ -116,14 +116,15 @@ object FaceAligner {
         faceWidthPx: Float,
         faceHeightPx: Float,
         detScore: Float,
-        keypointsPx: List<FacePoint>?
+        keypointsPx: List<FacePoint>?,
+        precomputedSharpness: Float? = null
     ): Float {
         // 1. Face resolution component (penalize tiny faces < 32px)
         val minDim = min(faceWidthPx, faceHeightPx)
         val sizeScore = ((minDim - 20f) / 76f).coerceIn(0f, 1f)
 
         // 2. Laplacian variance sharpness score on central region of 112x112 aligned crop
-        val sharpnessScore = computeLaplacianSharpness(alignedFace)
+        val sharpnessScore = precomputedSharpness ?: computeLaplacianSharpness(alignedFace)
 
         // 3. Frontal symmetry check using eye-to-nose horizontal balance
         val poseScore = if (keypointsPx != null && keypointsPx.size == 5) {
@@ -145,7 +146,7 @@ object FaceAligner {
             .coerceIn(0f, 1f)
     }
 
-    private fun computeLaplacianSharpness(face: RgbImageBuffer): Float {
+    internal fun computeLaplacianSharpness(face: RgbImageBuffer): Float {
         val w = face.width
         val h = face.height
         val pixels = face.argbPixels

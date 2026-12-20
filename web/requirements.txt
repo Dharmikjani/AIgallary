@@ -1,6 +1,8 @@
 numpy>=1.24.0
 Pillow>=10.0.0
 onnxruntime>=1.18.0
+# Optional Windows GPU offload (DirectML) — replace onnxruntime above with:
+# onnxruntime-directml>=1.18.0
 opencv-python-headless>=4.9.0
 fastapi>=0.110.0
 uvicorn>=0.29.0
