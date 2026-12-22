@@ -15,12 +15,15 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from ai_engine import FaceEngine, load_image_bgr, load_image_bgr
+from ai_engine import FaceEngine, load_image_bgr
 from cleanup import compute_dhash, compute_sharpness, group_near_duplicates
 from clusterer import (
     assign_new_faces_incremental,
+    get_same_photo_duplicates,
+    get_smart_pair_suggestions,
     merge_persons,
     recluster_all,
+    reject_cluster_pair,
     reject_faces_from_person,
     undo_rejection,
 )
@@ -575,6 +578,11 @@ class IgnoreIn(BaseModel):
     face_ids: List[int]
 
 
+class PairRejectIn(BaseModel):
+    person_a: int
+    person_b: int
+
+
 class ScanStartIn(BaseModel):
     recognizer_profile: Optional[str] = None
     model_mode: Optional[str] = None
@@ -968,6 +976,52 @@ def api_single_review():
             """
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/people/same-photo-review")
+def api_same_photo_review():
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        return get_same_photo_duplicates(conn, active_model_version(s["recognizer_profile"]))
+    finally:
+        conn.close()
+
+
+@app.post("/api/faces/confirm")
+def api_confirm_faces(payload: IgnoreIn):
+    if not payload.face_ids:
+        raise HTTPException(status_code=400, detail="No faces specified")
+    conn = connect()
+    try:
+        for fid in payload.face_ids:
+            conn.execute("UPDATE faces SET assignment_source = 1 WHERE face_id = ?", (fid,))
+        conn.commit()
+        return {"ok": True, "count": len(payload.face_ids)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/people/pair-review")
+def api_pair_review():
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        return get_smart_pair_suggestions(
+            conn, s["strictness"], active_model_version(s["recognizer_profile"]), limit=20
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/api/people/pair-reject")
+def api_pair_reject(payload: PairRejectIn):
+    conn = connect()
+    try:
+        reject_cluster_pair(conn, payload.person_a, payload.person_b)
+        return {"ok": True}
     finally:
         conn.close()
 

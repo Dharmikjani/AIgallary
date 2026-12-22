@@ -3,6 +3,7 @@ package com.djgallery.app.ai
 import com.djgallery.app.data.local.EmbeddingCodec
 import com.djgallery.app.data.local.FaceDao
 import com.djgallery.app.data.local.FaceEntity
+import com.djgallery.app.data.local.MediaDao
 import com.djgallery.app.data.local.NegativeConstraintEntity
 import com.djgallery.app.data.local.PersonDao
 import com.djgallery.app.data.local.PersonEntity
@@ -11,14 +12,52 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
- * Industry-grade multi-anchor clustering engine:
+ * Per-model calibrated thresholds (w600k_mbf v3 vs AdaFace IR-101 v2 have different cosine spreads).
+ */
+data class ModelClusterThresholds(
+    val assignThreshold: Float,
+    val mergeThreshold: Float,
+    val snnMinSim: Float,
+    val samePhotoAllowSim: Float,
+    val marginMin: Float,
+    val eventBurstBonus: Float
+) {
+    companion object {
+        fun forModel(modelVersion: Int, strictness: StrictnessLevel): ModelClusterThresholds {
+            return if (modelVersion == 3) { // Fast (w600k_mbf, RGB) — calibrated on 18k-face gallery
+                when (strictness) {
+                    StrictnessLevel.STRICT -> ModelClusterThresholds(0.54f, 0.60f, 0.38f, 0.72f, 0.03f, 0.03f)
+                    StrictnessLevel.BALANCED -> ModelClusterThresholds(0.45f, 0.52f, 0.38f, 0.72f, 0.03f, 0.03f)
+                    StrictnessLevel.LOOSE -> ModelClusterThresholds(0.38f, 0.45f, 0.38f, 0.72f, 0.03f, 0.03f)
+                }
+            } else { // Extreme (AdaFace IR-101, BGR, v2)
+                when (strictness) {
+                    StrictnessLevel.STRICT -> ModelClusterThresholds(0.52f, 0.58f, 0.35f, 0.68f, 0.03f, 0.03f)
+                    StrictnessLevel.BALANCED -> ModelClusterThresholds(0.43f, 0.50f, 0.35f, 0.68f, 0.03f, 0.03f)
+                    StrictnessLevel.LOOSE -> ModelClusterThresholds(0.36f, 0.43f, 0.35f, 0.68f, 0.03f, 0.03f)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * SOTA offline multi-anchor + SNN graph clustering core:
  * - Up to 12 diverse representative anchors per person (6 reserved for user-confirmed/manual tags,
- *   plus farthest-point pose/lighting/age coverage across quality-gated auto detections).
- * - User-locked anchor priority & top-3 consensus scoring to suppress single noisy outliers.
- * - Instant borderline auto-pull on Merge People.
- * - Reversible Undo snapshots + similar wrong-face neighbor discovery on "Not This Person".
+ *   plus photo-preferring farthest-point pose/lighting/age coverage across quality-gated detections).
+ * - Quality-weighted L2-normalized spherical mean prototype (vMF centroid).
+ * - Smart Same-Photo Constraint: prevents siblings/friends in the same photo from merging while
+ *   still allowing edited collages / mirror selfies (very high cosine similarity).
+ * - Top-K Shared Nearest Neighbors (SNN Jaccard) re-ranking + Chinese Whispers community detection.
+ * - Margin/ambiguity gate (top1 - top2) + ±2 min event-burst soft temporal prior.
+ * - Average-linkage cluster merging to eliminate single-anchor snowballing.
  */
 object MultiAnchorClusteringCore {
     const val MAX_ANCHORS_PER_PERSON = 12
@@ -26,6 +65,12 @@ object MultiAnchorClusteringCore {
     private const val DIVERSITY_MAX_SIM = 0.88f
     private const val MIN_ANCHOR_QUALITY = 0.28f
     const val SIMILAR_WRONG_FACE_THRESHOLD = 0.44f
+    const val CORE_PHOTO_MIN_QUALITY = 0.42f
+    const val CORE_VIDEO_MIN_QUALITY = 0.50f
+    const val EVENT_BURST_WINDOW_MS = 120_000L
+    const val SNN_TOP_K = 20
+    const val SNN_COS_WEIGHT = 0.72f
+    const val SNN_JACCARD_WEIGHT = 0.28f
 
     data class ClusterAnchor(
         val embedding: FloatArray,
@@ -38,14 +83,20 @@ object MultiAnchorClusteringCore {
         val embedding: FloatArray,
         val qualityScore: Float,
         val personId: Long?,
-        val isLockedAssignment: Boolean, // USER_CONFIRMED or MANUAL_TAG
-        val isIgnored: Boolean
+        val isLockedAssignment: Boolean,
+        val isIgnored: Boolean,
+        val mediaStoreId: Long = 0L,
+        val isVideo: Boolean = false,
+        val dateTakenMs: Long = 0L
     )
 
     data class ClusterPerson(
         val personId: Long,
         val isNamed: Boolean,
-        val anchors: List<ClusterAnchor>
+        val anchors: List<ClusterAnchor>,
+        val centroid: FloatArray? = null,
+        val photoMediaEmbs: Map<Long, List<FloatArray>> = emptyMap(),
+        val mediaTimes: List<Long> = emptyList()
     )
 
     data class SimilarFaceCandidate(
@@ -58,12 +109,22 @@ object MultiAnchorClusteringCore {
         val bottomNorm: Float
     )
 
-    /**
-     * Selects up to [MAX_ANCHORS_PER_PERSON] diverse, high-quality representative anchors.
-     * Prioritizes user-locked faces (confirmed/manual tags), then uses farthest-point sampling
-     * among quality-gated auto faces so front, side, specs, beard, and age looks are covered
-     * without duplicating near-identical burst shots.
-     */
+    fun computeWeightedCentroid(faces: List<ClusterFace>): FloatArray? {
+        val active = faces.filter { !it.isIgnored }
+        if (active.isEmpty()) return null
+        val dim = active.first().embedding.size
+        val acc = FloatArray(dim)
+        for (f in active) {
+            var w = max(0.15f, f.qualityScore)
+            if (f.isLockedAssignment) w *= 1.5f
+            val e = f.embedding
+            for (i in 0 until min(dim, e.size)) {
+                acc[i] += e[i] * w
+            }
+        }
+        return EdgeFaceEmbedder.l2Normalize(acc)
+    }
+
     fun selectDiverseAnchors(faces: List<ClusterFace>): List<ClusterAnchor> {
         val active = faces.filter { !it.isIgnored }
         if (active.isEmpty()) return emptyList()
@@ -87,12 +148,12 @@ object MultiAnchorClusteringCore {
             }
         }
 
-        // Tier 2: Farthest-point diversity sampling across quality-gated faces
-        val qualityPool = active
+        // Tier 2: Farthest-point diversity sampling (preferring still photos over video frames)
+        val remainingPool = active
             .filter { it.faceId !in usedIds && (it.isLockedAssignment || it.qualityScore >= MIN_ANCHOR_QUALITY) }
-            .sortedByDescending { it.qualityScore }
+            .sortedWith(compareByDescending<ClusterFace> { if (it.isVideo) 0 else 1 }.thenByDescending { it.qualityScore })
+            .toMutableList()
 
-        val remainingPool = qualityPool.toMutableList()
         if (selected.isEmpty() && remainingPool.isNotEmpty()) {
             val best = remainingPool.removeAt(0)
             selected.add(ClusterAnchor(best.embedding, best.isLockedAssignment, best.qualityScore))
@@ -100,7 +161,6 @@ object MultiAnchorClusteringCore {
         }
 
         while (selected.size < MAX_ANCHORS_PER_PERSON && remainingPool.isNotEmpty()) {
-            // Pick candidate with lowest max similarity to already selected anchors (weighted slightly by quality)
             var bestIdx = -1
             var bestScore = Float.NEGATIVE_INFINITY
             for (i in remainingPool.indices) {
@@ -111,7 +171,8 @@ object MultiAnchorClusteringCore {
                     if (sim > maxSimToSelected) maxSimToSelected = sim
                 }
                 if (maxSimToSelected > DIVERSITY_MAX_SIM && !cand.isLockedAssignment) continue
-                val diversityGain = (1f - maxSimToSelected) * 0.72f + cand.qualityScore * 0.28f
+                val photoBonus = if (!cand.isVideo) 0.05f else 0f
+                val diversityGain = (1f - maxSimToSelected) * 0.72f + cand.qualityScore * 0.28f + photoBonus
                 if (diversityGain > bestScore) {
                     bestScore = diversityGain
                     bestIdx = i
@@ -123,7 +184,6 @@ object MultiAnchorClusteringCore {
             usedIds.add(chosen.faceId)
         }
 
-        // Fallback if all faces were below MIN_ANCHOR_QUALITY
         if (selected.isEmpty()) {
             return active.sortedByDescending { it.qualityScore }
                 .take(3)
@@ -132,23 +192,81 @@ object MultiAnchorClusteringCore {
         return selected
     }
 
-    /**
-     * Scores [embedding] against every eligible [ClusterPerson].
-     * - If the strongest match is a user-locked anchor, trusts it directly (with slight boost).
-     * - Otherwise blends top-3 anchor consensus (0.70 / 0.20 / 0.10) to resist single noisy outliers.
-     */
+    fun buildClusterPerson(personId: Long, isNamed: Boolean, faces: List<ClusterFace>): ClusterPerson {
+        val photoMap = HashMap<Long, MutableList<FloatArray>>()
+        val times = ArrayList<Long>()
+        for (f in faces) {
+            if (f.isIgnored) continue
+            if (f.dateTakenMs > 0L) times.add(f.dateTakenMs)
+            if (!f.isVideo && f.mediaStoreId > 0L) {
+                photoMap.getOrPut(f.mediaStoreId) { mutableListOf() }.add(f.embedding)
+            }
+        }
+        return ClusterPerson(
+            personId = personId,
+            isNamed = isNamed,
+            anchors = selectDiverseAnchors(faces),
+            centroid = computeWeightedCentroid(faces),
+            photoMediaEmbs = photoMap,
+            mediaTimes = times.takeLast(40)
+        )
+    }
+
+    fun samePhotoViolated(
+        embedding: FloatArray,
+        mediaStoreId: Long,
+        isVideo: Boolean,
+        person: ClusterPerson,
+        samePhotoAllowSim: Float
+    ): Boolean {
+        if (isVideo || mediaStoreId <= 0L) return false
+        val others = person.photoMediaEmbs[mediaStoreId] ?: return false
+        return others.any { EdgeFaceEmbedder.cosineSimilarity(embedding, it) < samePhotoAllowSim }
+    }
+
+    fun clustersViolateSamePhoto(
+        facesA: List<ClusterFace>,
+        facesB: List<ClusterFace>,
+        samePhotoAllowSim: Float
+    ): Boolean {
+        val photosA = HashMap<Long, MutableList<FloatArray>>()
+        for (f in facesA) {
+            if (!f.isVideo && f.mediaStoreId > 0L) {
+                photosA.getOrPut(f.mediaStoreId) { mutableListOf() }.add(f.embedding)
+            }
+        }
+        if (photosA.isEmpty()) return false
+        for (fb in facesB) {
+            if (fb.isVideo || fb.mediaStoreId <= 0L) continue
+            val embsA = photosA[fb.mediaStoreId] ?: continue
+            if (embsA.any { EdgeFaceEmbedder.cosineSimilarity(it, fb.embedding) < samePhotoAllowSim }) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun findBestMatchingPerson(
         embedding: FloatArray,
         persons: List<ClusterPerson>,
         blockedPersonIds: Set<Long>,
-        threshold: Float
+        threshold: Float,
+        candMediaStoreId: Long = 0L,
+        candIsVideo: Boolean = false,
+        candDateTakenMs: Long = 0L,
+        samePhotoAllowSim: Float = 0.72f,
+        marginMin: Float = 0f,
+        eventBurstBonus: Float = 0f
     ): Long? {
         var bestPersonId: Long? = null
-        var bestScore = threshold
+        var bestScore = -1f
+        var secondScore = -1f
+        var bestUsedLocked = false
 
         for (person in persons) {
             if (person.personId in blockedPersonIds) continue
             if (person.anchors.isEmpty()) continue
+            if (samePhotoViolated(embedding, candMediaStoreId, candIsVideo, person, samePhotoAllowSim)) continue
 
             var s1 = -1f
             var s2 = -1f
@@ -170,9 +288,7 @@ object MultiAnchorClusteringCore {
                         s3 = s2
                         s2 = sim
                     }
-                    sim > s3 -> {
-                        s3 = sim
-                    }
+                    sim > s3 -> s3 = sim
                 }
             }
 
@@ -184,24 +300,160 @@ object MultiAnchorClusteringCore {
                 else -> s1
             }
 
-            val effectiveScore = if (bestLockedSim >= threshold) {
-                maxOf(consensus, bestLockedSim)
-            } else {
-                consensus
+            val usedLocked = bestLockedSim >= threshold
+            var effectiveScore = if (usedLocked) maxOf(consensus, bestLockedSim) else consensus
+            if (eventBurstBonus > 0f && candDateTakenMs > 0L && person.mediaTimes.isNotEmpty()) {
+                if (person.mediaTimes.any { abs(candDateTakenMs - it) <= EVENT_BURST_WINDOW_MS }) {
+                    effectiveScore += eventBurstBonus
+                }
             }
 
-            if (effectiveScore >= bestScore) {
+            if (effectiveScore > bestScore) {
+                secondScore = bestScore
                 bestScore = effectiveScore
                 bestPersonId = person.personId
+                bestUsedLocked = usedLocked
+            } else if (effectiveScore > secondScore) {
+                secondScore = effectiveScore
+            }
+        }
+
+        if (bestPersonId == null || bestScore < threshold) return null
+        if (marginMin > 0f && !bestUsedLocked && bestScore < threshold + 0.08f) {
+            if (secondScore >= threshold - 0.04f && (bestScore - secondScore) < marginMin) {
+                return null
             }
         }
         return bestPersonId
     }
 
     /**
-     * Given rejected face embeddings, ranks remaining auto-assigned faces in the same cluster
-     * that look suspiciously similar so the user can remove them in one tap.
+     * Order-independent SNN (Shared Nearest Neighbors Jaccard) + Chinese Whispers graph clustering.
      */
+    fun runSnnChineseWhispers(
+        faces: List<ClusterFace>,
+        seedLabels: LongArray,
+        pinnedMask: BooleanArray,
+        blockedByFace: Map<Long, Set<Long>>,
+        snnMinSim: Float,
+        mergeEdgeThresh: Float,
+        samePhotoAllowSim: Float,
+        eventBurstBonus: Float,
+        topK: Int = SNN_TOP_K,
+        iterations: Int = 10
+    ): LongArray {
+        val n = faces.size
+        if (n <= 1) return seedLabels.copyOf()
+
+        val k = min(topK, n - 1)
+        val nbrIndices = Array(n) { IntArray(0) }
+        val nbrSets = Array<HashSet<Int>>(n) { HashSet() }
+        val nbrSims = Array(n) { FloatArray(0) }
+
+        for (i in 0 until n) {
+            val ei = faces[i].embedding
+            // Collect candidates above snnMinSim (bounded to topK)
+            val cands = ArrayList<Pair<Int, Float>>(32)
+            for (j in 0 until n) {
+                if (i == j) continue
+                val s = EdgeFaceEmbedder.cosineSimilarity(ei, faces[j].embedding)
+                if (s >= snnMinSim) {
+                    cands.add(j to s)
+                }
+            }
+            cands.sortByDescending { it.second }
+            val m = min(k, cands.size)
+            val idxArr = IntArray(m)
+            val simArr = FloatArray(m)
+            val setI = HashSet<Int>(m * 2)
+            for (t in 0 until m) {
+                idxArr[t] = cands[t].first
+                simArr[t] = cands[t].second
+                setI.add(cands[t].first)
+            }
+            nbrIndices[i] = idxArr
+            nbrSims[i] = simArr
+            nbrSets[i] = setI
+        }
+
+        val adj = Array(n) { ArrayList<Pair<Int, Float>>() }
+        for (i in 0 until n) {
+            val fi = faces[i]
+            val setI = nbrSets[i]
+            val idxs = nbrIndices[i]
+            val sims = nbrSims[i]
+            for (t in idxs.indices) {
+                val j = idxs[t]
+                val cs = sims[t]
+                val fj = faces[j]
+                if (!fi.isVideo && !fj.isVideo && fi.mediaStoreId > 0L && fi.mediaStoreId == fj.mediaStoreId) {
+                    if (cs < samePhotoAllowSim) continue
+                }
+                if (pinnedMask[j] && seedLabels[j] in blockedByFace[fi.faceId].orEmpty()) continue
+                if (pinnedMask[i] && seedLabels[i] in blockedByFace[fj.faceId].orEmpty()) continue
+
+                val setJ = nbrSets[j]
+                var inter = 0
+                for (x in setI) if (x in setJ) inter++
+                val union = setI.size + setJ.size - inter
+                val jaccard = if (union > 0) inter.toFloat() / union.toFloat() else 0f
+                val burst = if (fi.mediaStoreId != fj.mediaStoreId && fi.dateTakenMs > 0L && fj.dateTakenMs > 0L &&
+                    abs(fi.dateTakenMs - fj.dateTakenMs) <= EVENT_BURST_WINDOW_MS
+                ) eventBurstBonus else 0f
+                val affinity = SNN_COS_WEIGHT * cs + SNN_JACCARD_WEIGHT * jaccard + burst
+                if (cs >= mergeEdgeThresh || affinity >= mergeEdgeThresh - 0.04f) {
+                    adj[i].add(j to affinity)
+                }
+            }
+        }
+
+        // Index ALL still-photo faces by mediaStoreId so same-photo conflict catches low-sim (< snnMinSim) pairs
+        val stillPhotoMembers = HashMap<Long, MutableList<Int>>()
+        for (i in 0 until n) {
+            val f = faces[i]
+            if (!f.isVideo && f.mediaStoreId > 0L) {
+                stillPhotoMembers.getOrPut(f.mediaStoreId) { mutableListOf() }.add(i)
+            }
+        }
+
+        val labels = seedLabels.copyOf()
+        val order = (0 until n).sortedByDescending { faces[it].qualityScore }
+        for (iter in 0 until iterations) {
+            var changed = 0
+            for (i in order) {
+                if (pinnedMask[i] || adj[i].isEmpty()) continue
+                val fi = faces[i]
+                val blockedI = blockedByFace[fi.faceId].orEmpty()
+                val weights = HashMap<Long, Float>()
+                for ((j, w) in adj[i]) {
+                    val lb = labels[j]
+                    if (lb in blockedI) continue
+                    weights[lb] = (weights[lb] ?: 0f) + w
+                }
+                if (weights.isEmpty()) continue
+                val samePeers = if (!fi.isVideo && fi.mediaStoreId > 0L) stillPhotoMembers[fi.mediaStoreId].orEmpty() else emptyList()
+                for ((bestLb, _) in weights.entries.sortedByDescending { it.value }) {
+                    if (bestLb == labels[i]) break
+                    var conflict = false
+                    for (j in samePeers) {
+                        if (j == i || labels[j] != bestLb) continue
+                        if (EdgeFaceEmbedder.cosineSimilarity(fi.embedding, faces[j].embedding) < samePhotoAllowSim) {
+                            conflict = true
+                            break
+                        }
+                    }
+                    if (!conflict) {
+                        labels[i] = bestLb
+                        changed++
+                        break
+                    }
+                }
+            }
+            if (changed == 0) break
+        }
+        return labels
+    }
+
     fun findSimilarFaces(
         rejectedEmbeddings: List<FloatArray>,
         remainingFaces: List<ClusterFace>,
@@ -244,11 +496,61 @@ data class RejectionResult(
     val similarWrongFaces: List<MultiAnchorClusteringCore.SimilarFaceCandidate>
 )
 
+data class SamePhotoDuplicateItem(
+    val mediaStoreId: Long,
+    val contentUri: String,
+    val displayName: String,
+    val personId: Long,
+    val personName: String,
+    val faceIds: List<Long>,
+    val minSimilarity: Float,
+    val likelyCollage: Boolean
+)
+
+data class SmartPairSuggestion(
+    val personA: Long,
+    val nameA: String,
+    val countA: Int,
+    val coverUriA: String?,
+    val personB: Long,
+    val nameB: String,
+    val countB: Int,
+    val coverUriB: String?,
+    val similarity: Float
+)
+
 class FaceClusteringManager(
     private val faceDao: FaceDao,
-    private val personDao: PersonDao
+    private val personDao: PersonDao,
+    private val mediaDao: MediaDao? = null
 ) {
     private val mutex = Mutex()
+
+    private suspend fun loadMediaMeta(): Map<Long, Pair<Boolean, Long>> {
+        val dao = mediaDao ?: return emptyMap()
+        return dao.getAllSnapshot().associate { it.mediaStoreId to (it.isVideo to it.dateTakenMs) }
+    }
+
+    private fun toClusterFace(
+        f: FaceEntity,
+        modelVersion: Int,
+        mediaMeta: Map<Long, Pair<Boolean, Long>>
+    ): MultiAnchorClusteringCore.ClusterFace? {
+        if (f.modelVersion != modelVersion) return null
+        val emb = f.embedding?.let { EmbeddingCodec.decode(it) } ?: return null
+        val meta = mediaMeta[f.mediaStoreId]
+        return MultiAnchorClusteringCore.ClusterFace(
+            faceId = f.faceId,
+            embedding = emb,
+            qualityScore = f.qualityScore,
+            personId = f.personId,
+            isLockedAssignment = f.assignmentSource != FaceEntity.SOURCE_AUTO,
+            isIgnored = f.isIgnored,
+            mediaStoreId = f.mediaStoreId,
+            isVideo = meta?.first ?: (f.videoTimestampMs != null),
+            dateTakenMs = meta?.second ?: 0L
+        )
+    }
 
     suspend fun assignNewFacesIncremental(
         newFaceIds: List<Long>,
@@ -257,20 +559,13 @@ class FaceClusteringManager(
     ) = mutex.withLock {
         withContext(Dispatchers.Default) {
             if (newFaceIds.isEmpty()) return@withContext
-
+            val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
+            val mediaMeta = loadMediaMeta()
             val allFaces = faceDao.getAllActiveFaces()
             val decoded = HashMap<Long, MultiAnchorClusteringCore.ClusterFace>(allFaces.size)
             for (f in allFaces) {
-                if (f.modelVersion != modelVersion) continue
-                val emb = f.embedding?.let { EmbeddingCodec.decode(it) } ?: continue
-                decoded[f.faceId] = MultiAnchorClusteringCore.ClusterFace(
-                    faceId = f.faceId,
-                    embedding = emb,
-                    qualityScore = f.qualityScore,
-                    personId = f.personId,
-                    isLockedAssignment = f.assignmentSource != FaceEntity.SOURCE_AUTO,
-                    isIgnored = f.isIgnored
-                )
+                val cf = toClusterFace(f, modelVersion, mediaMeta) ?: continue
+                decoded[cf.faceId] = cf
             }
 
             val constraints = faceDao.getAllNegativeConstraints()
@@ -282,16 +577,15 @@ class FaceClusteringManager(
             val facesByPerson = decoded.values.filter { it.personId != null }.groupBy { it.personId!! }
 
             val clusterPersons = allPersons.map { p ->
-                val anchors = MultiAnchorClusteringCore.selectDiverseAnchors(facesByPerson[p.personId].orEmpty())
-                MultiAnchorClusteringCore.ClusterPerson(
-                    personId = p.personId,
-                    isNamed = personNamedMap[p.personId] == true,
-                    anchors = anchors
+                MultiAnchorClusteringCore.buildClusterPerson(
+                    p.personId,
+                    personNamedMap[p.personId] == true,
+                    facesByPerson[p.personId].orEmpty()
                 )
             }.toMutableList()
 
-            val updatedPersonAnchors = HashMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>()
-            facesByPerson.forEach { (pid, list) -> updatedPersonAnchors[pid] = list.toMutableList() }
+            val updatedPersonFaces = HashMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>()
+            facesByPerson.forEach { (pid, list) -> updatedPersonFaces[pid] = list.toMutableList() }
 
             for (faceId in newFaceIds) {
                 val cf = decoded[faceId] ?: continue
@@ -302,31 +596,33 @@ class FaceClusteringManager(
                     embedding = cf.embedding,
                     persons = clusterPersons,
                     blockedPersonIds = blocked,
-                    threshold = strictness.assignThreshold
+                    threshold = cfg.assignThreshold,
+                    candMediaStoreId = cf.mediaStoreId,
+                    candIsVideo = cf.isVideo,
+                    candDateTakenMs = cf.dateTakenMs,
+                    samePhotoAllowSim = cfg.samePhotoAllowSim,
+                    marginMin = cfg.marginMin,
+                    eventBurstBonus = cfg.eventBurstBonus
                 )
 
                 val targetPersonId = matchedPersonId ?: run {
                     val newPid = personDao.insertPerson(PersonEntity())
                     val newList = mutableListOf(cf.copy(personId = newPid))
-                    updatedPersonAnchors[newPid] = newList
-                    clusterPersons.add(
-                        MultiAnchorClusteringCore.ClusterPerson(
-                            personId = newPid,
-                            isNamed = false,
-                            anchors = MultiAnchorClusteringCore.selectDiverseAnchors(newList)
-                        )
-                    )
+                    updatedPersonFaces[newPid] = newList
+                    clusterPersons.add(MultiAnchorClusteringCore.buildClusterPerson(newPid, false, newList))
                     newPid
                 }
 
                 faceDao.updateFaceAssignment(faceId, targetPersonId, FaceEntity.SOURCE_AUTO)
                 if (matchedPersonId != null) {
-                    val list = updatedPersonAnchors.getOrPut(matchedPersonId) { mutableListOf() }
+                    val list = updatedPersonFaces.getOrPut(matchedPersonId) { mutableListOf() }
                     list.add(cf.copy(personId = matchedPersonId))
                     val idx = clusterPersons.indexOfFirst { it.personId == matchedPersonId }
                     if (idx >= 0) {
-                        clusterPersons[idx] = clusterPersons[idx].copy(
-                            anchors = MultiAnchorClusteringCore.selectDiverseAnchors(list)
+                        clusterPersons[idx] = MultiAnchorClusteringCore.buildClusterPerson(
+                            matchedPersonId,
+                            personNamedMap[matchedPersonId] == true,
+                            list
                         )
                     }
                 }
@@ -342,22 +638,22 @@ class FaceClusteringManager(
     }
 
     suspend fun setPersonHidden(personId: Long, hidden: Boolean) = mutex.withLock {
-        withContext(Dispatchers.Default) {
-            personDao.setHidden(personId, hidden)
-        }
+        withContext(Dispatchers.Default) { personDao.setHidden(personId, hidden) }
     }
 
     suspend fun setPersonPinned(personId: Long, pinned: Boolean) = mutex.withLock {
+        withContext(Dispatchers.Default) { personDao.setPinned(personId, pinned) }
+    }
+
+    suspend fun confirmFaces(faceIds: List<Long>) = mutex.withLock {
         withContext(Dispatchers.Default) {
-            personDao.setPinned(personId, pinned)
+            for (fid in faceIds) {
+                val f = faceDao.getFaceById(fid) ?: continue
+                faceDao.updateFaceAssignment(fid, f.personId, FaceEntity.SOURCE_USER_CONFIRMED)
+            }
         }
     }
 
-    /**
-     * Merges [sourceIds] into [targetId], safely resolving negative constraint collisions,
-     * refreshes target's 12 diverse anchors, and immediately auto-pulls any matching
-     * unnamed 1-photo auto clusters into [targetId].
-     */
     suspend fun mergePersons(
         sourceIds: List<Long>,
         targetId: Long,
@@ -365,6 +661,7 @@ class FaceClusteringManager(
         modelVersion: Int = FaceEngine.MODEL_VERSION
     ): MergeResult = mutex.withLock {
         withContext(Dispatchers.Default) {
+            val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
             val toMerge = sourceIds.filter { it != targetId }.distinct()
             if (toMerge.isEmpty()) return@withContext MergeResult(0, 0)
 
@@ -376,7 +673,7 @@ class FaceClusteringManager(
             }
             faceDao.deleteSelfNegativeConstraints(targetId)
 
-            // Immediately build refreshed 12 anchors for target and auto-pull matching 1-photo unnamed faces
+            val mediaMeta = loadMediaMeta()
             val allFaces = faceDao.getAllActiveFaces()
             val allPersons = personDao.getAllPersons()
             val personById = allPersons.associateBy { it.personId }
@@ -386,38 +683,39 @@ class FaceClusteringManager(
 
             val facesByPerson = allFaces.filter { it.personId != null && it.modelVersion == modelVersion }
                 .groupBy { it.personId!! }
-            val targetClusterFaces = facesByPerson[targetId].orEmpty().mapNotNull { toClusterFace(it, modelVersion) }
-            val targetClusterPerson = MultiAnchorClusteringCore.ClusterPerson(
-                personId = targetId,
-                isNamed = personById[targetId]?.name != null,
-                anchors = MultiAnchorClusteringCore.selectDiverseAnchors(targetClusterFaces)
+            val targetClusterFaces = facesByPerson[targetId].orEmpty().mapNotNull { toClusterFace(it, modelVersion, mediaMeta) }
+            val targetClusterPerson = MultiAnchorClusteringCore.buildClusterPerson(
+                targetId,
+                personById[targetId]?.name != null,
+                targetClusterFaces
             )
 
             val autoPulledIds = ArrayList<Long>()
             for ((pid, pFaces) in facesByPerson) {
                 if (pid == targetId) continue
                 val person = personById[pid] ?: continue
-                // Only auto-pull single-photo unnamed auto-assigned clusters (never override named/manual groups!)
                 if (person.name != null || pFaces.size != 1) continue
                 val onlyFace = pFaces.first()
-                if (onlyFace.modelVersion != modelVersion) continue
-                if (onlyFace.assignmentSource != FaceEntity.SOURCE_AUTO || onlyFace.isIgnored) continue
+                if (onlyFace.modelVersion != modelVersion || onlyFace.assignmentSource != FaceEntity.SOURCE_AUTO || onlyFace.isIgnored) continue
                 if (targetId in constraints[onlyFace.faceId].orEmpty()) continue
 
-                val emb = onlyFace.embedding?.let { EmbeddingCodec.decode(it) } ?: continue
+                val cf = toClusterFace(onlyFace, modelVersion, mediaMeta) ?: continue
                 val matched = MultiAnchorClusteringCore.findBestMatchingPerson(
-                    embedding = emb,
+                    embedding = cf.embedding,
                     persons = listOf(targetClusterPerson),
                     blockedPersonIds = constraints[onlyFace.faceId].orEmpty(),
-                    threshold = strictness.assignThreshold
+                    threshold = cfg.assignThreshold,
+                    candMediaStoreId = cf.mediaStoreId,
+                    candIsVideo = cf.isVideo,
+                    candDateTakenMs = cf.dateTakenMs,
+                    samePhotoAllowSim = cfg.samePhotoAllowSim,
+                    eventBurstBonus = cfg.eventBurstBonus
                 )
-                if (matched == targetId) {
-                    autoPulledIds.add(onlyFace.faceId)
-                }
+                if (matched == targetId) autoPulledIds.add(onlyFace.faceId)
             }
 
             if (autoPulledIds.isNotEmpty()) {
-                autoPulledIds.chunked(500).forEach { chunk ->
+                autoPulledIds.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
                     faceDao.updateFacesAssignment(chunk, targetId, FaceEntity.SOURCE_AUTO)
                 }
             }
@@ -426,11 +724,6 @@ class FaceClusteringManager(
         }
     }
 
-    /**
-     * Blocks [faceIds] from [rejectedPersonId], re-assigns them to the next best eligible cluster,
-     * returns a reversible [RejectionUndoSnapshot] plus any visually similar remaining faces inside
-     * [rejectedPersonId] so the user can remove them together.
-     */
     suspend fun rejectFacesFromPerson(
         faceIds: List<Long>,
         rejectedPersonId: Long,
@@ -439,17 +732,15 @@ class FaceClusteringManager(
         modelVersion: Int = FaceEngine.MODEL_VERSION
     ): RejectionResult = mutex.withLock {
         withContext(Dispatchers.Default) {
+            val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
+            val mediaMeta = loadMediaMeta()
             val previousStates = ArrayList<FacePreviousState>(faceIds.size)
             val rejectedEmbeddings = ArrayList<FloatArray>(faceIds.size)
 
             for (faceId in faceIds) {
                 val existing = faceDao.getFaceById(faceId) ?: continue
                 previousStates.add(
-                    FacePreviousState(
-                        faceId = existing.faceId,
-                        previousPersonId = existing.personId,
-                        previousSource = existing.assignmentSource
-                    )
+                    FacePreviousState(existing.faceId, existing.personId, existing.assignmentSource)
                 )
                 if (existing.modelVersion == modelVersion) {
                     existing.embedding?.let { rejectedEmbeddings.add(EmbeddingCodec.decode(it)) }
@@ -460,56 +751,49 @@ class FaceClusteringManager(
                 faceDao.updateFaceAssignment(faceId, null, FaceEntity.SOURCE_AUTO)
             }
 
-            val remainingPersons = buildClusterPersons(modelVersion)
+            val remainingPersons = buildClusterPersons(modelVersion, mediaMeta)
             val constraints = faceDao.getAllNegativeConstraints()
                 .groupBy({ it.faceId }, { it.blockedPersonId })
                 .mapValues { it.value.toSet() }
 
             for (faceId in faceIds) {
                 val face = faceDao.getFaceById(faceId) ?: continue
-                if (face.modelVersion != modelVersion) continue
-                val emb = face.embedding?.let { EmbeddingCodec.decode(it) } ?: continue
+                val cf = toClusterFace(face, modelVersion, mediaMeta) ?: continue
                 val blocked = constraints[faceId].orEmpty()
                 val match = MultiAnchorClusteringCore.findBestMatchingPerson(
-                    embedding = emb,
+                    embedding = cf.embedding,
                     persons = remainingPersons,
                     blockedPersonIds = blocked,
-                    threshold = strictness.assignThreshold
+                    threshold = cfg.assignThreshold,
+                    candMediaStoreId = cf.mediaStoreId,
+                    candIsVideo = cf.isVideo,
+                    candDateTakenMs = cf.dateTakenMs,
+                    samePhotoAllowSim = cfg.samePhotoAllowSim,
+                    marginMin = cfg.marginMin
                 )
                 val nextPersonId = match ?: personDao.insertPerson(PersonEntity())
                 faceDao.updateFaceAssignment(faceId, nextPersonId, FaceEntity.SOURCE_AUTO)
             }
 
-            // Look for similar wrong faces still sitting inside rejectedPersonId
             val similarCandidates = if (suggestSimilar && rejectedEmbeddings.isNotEmpty()) {
                 val stillInPerson = faceDao.getFacesByPerson(rejectedPersonId)
                 val byId = stillInPerson.associateBy { it.faceId }
-                val clusterFaces = stillInPerson.mapNotNull { toClusterFace(it, modelVersion) }
-                MultiAnchorClusteringCore.findSimilarFaces(
-                    rejectedEmbeddings = rejectedEmbeddings,
-                    remainingFaces = clusterFaces
-                ).mapNotNull { (cf, sim) ->
-                    val entity = byId[cf.faceId] ?: return@mapNotNull null
-                    MultiAnchorClusteringCore.SimilarFaceCandidate(
-                        faceId = entity.faceId,
-                        mediaStoreId = entity.mediaStoreId,
-                        similarity = sim,
-                        leftNorm = entity.leftNorm,
-                        topNorm = entity.topNorm,
-                        rightNorm = entity.rightNorm,
-                        bottomNorm = entity.bottomNorm
-                    )
-                }
+                val clusterFaces = stillInPerson.mapNotNull { toClusterFace(it, modelVersion, mediaMeta) }
+                MultiAnchorClusteringCore.findSimilarFaces(rejectedEmbeddings, clusterFaces)
+                    .mapNotNull { (cf, sim) ->
+                        val entity = byId[cf.faceId] ?: return@mapNotNull null
+                        MultiAnchorClusteringCore.SimilarFaceCandidate(
+                            entity.faceId, entity.mediaStoreId, sim,
+                            entity.leftNorm, entity.topNorm, entity.rightNorm, entity.bottomNorm
+                        )
+                    }
             } else {
                 emptyList()
             }
 
             personDao.deleteEmptyUnnamedPersons()
             RejectionResult(
-                undoSnapshot = RejectionUndoSnapshot(
-                    rejectedPersonId = rejectedPersonId,
-                    previousStates = previousStates
-                ),
+                undoSnapshot = RejectionUndoSnapshot(rejectedPersonId, previousStates),
                 similarWrongFaces = similarCandidates
             )
         }
@@ -573,11 +857,26 @@ class FaceClusteringManager(
         }
     }
 
+    suspend fun rejectClusterPair(personA: Long, personB: Long) = mutex.withLock {
+        withContext(Dispatchers.Default) {
+            val facesA = faceDao.getFacesByPerson(personA)
+            val facesB = faceDao.getFacesByPerson(personB)
+            for (fa in facesA) {
+                faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fa.faceId, blockedPersonId = personB))
+            }
+            for (fb in facesB) {
+                faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fb.faceId, blockedPersonId = personA))
+            }
+        }
+    }
+
     suspend fun reclusterAll(
         strictness: StrictnessLevel,
         modelVersion: Int = FaceEngine.MODEL_VERSION
     ) = mutex.withLock {
         withContext(Dispatchers.Default) {
+            val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
+            val mediaMeta = loadMediaMeta()
             val allFaces = faceDao.getAllActiveFaces()
             val allPersons = personDao.getAllPersons()
             val constraints = faceDao.getAllNegativeConstraints()
@@ -585,82 +884,264 @@ class FaceClusteringManager(
                 .mapValues { it.value.toSet() }
 
             val personMap = allPersons.associateBy { it.personId }.toMutableMap()
-            val decoded = allFaces.mapNotNull { toClusterFace(it, modelVersion) }
+            val decoded = allFaces.mapNotNull { toClusterFace(it, modelVersion, mediaMeta) }
 
             val seededByPerson = HashMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>()
-            val toAssign = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
+            val stage1PhotoAuto = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
+            val stage1bVideoAuto = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
+            val stage2LowQAuto = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
 
             for (cf in decoded) {
                 val pid = cf.personId
-                val isNamedPerson = pid != null && personMap[pid]?.name != null
-                if (cf.isLockedAssignment || isNamedPerson) {
-                    if (pid != null) {
+                val isNamed = pid != null && personMap[pid]?.name != null
+                when {
+                    (cf.isLockedAssignment || isNamed) && pid != null ->
                         seededByPerson.getOrPut(pid) { mutableListOf() }.add(cf)
-                    }
-                } else {
-                    toAssign.add(cf.copy(personId = null))
+                    !cf.isVideo && cf.qualityScore >= MultiAnchorClusteringCore.CORE_PHOTO_MIN_QUALITY ->
+                        stage1PhotoAuto.add(cf.copy(personId = null))
+                    cf.isVideo && cf.qualityScore >= MultiAnchorClusteringCore.CORE_VIDEO_MIN_QUALITY ->
+                        stage1bVideoAuto.add(cf.copy(personId = null))
+                    else ->
+                        stage2LowQAuto.add(cf.copy(personId = null))
                 }
             }
 
-            val clusterPersons = seededByPerson.map { (pid, list) ->
-                MultiAnchorClusteringCore.ClusterPerson(
-                    personId = pid,
-                    isNamed = personMap[pid]?.name != null,
-                    anchors = MultiAnchorClusteringCore.selectDiverseAnchors(list)
+            suspend fun runGraphStage(pool: List<MultiAnchorClusteringCore.ClusterFace>) {
+                if (pool.isEmpty()) return
+                val graphFaces = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
+                val seedLabelsList = ArrayList<Long>()
+                val pinnedList = ArrayList<Boolean>()
+                for ((pid, list) in seededByPerson) {
+                    val reps = list.sortedWith(
+                        compareByDescending<MultiAnchorClusteringCore.ClusterFace> { it.isLockedAssignment }
+                            .thenByDescending { it.qualityScore }
+                    ).take(6)
+                    for (rf in reps) {
+                        graphFaces.add(rf)
+                        seedLabelsList.add(pid)
+                        pinnedList.add(true)
+                    }
+                }
+                var nextTmp = -1L
+                for (cf in pool) {
+                    graphFaces.add(cf)
+                    seedLabelsList.add(nextTmp--)
+                    pinnedList.add(false)
+                }
+
+                val out = MultiAnchorClusteringCore.runSnnChineseWhispers(
+                    faces = graphFaces,
+                    seedLabels = seedLabelsList.toLongArray(),
+                    pinnedMask = pinnedList.toBooleanArray(),
+                    blockedByFace = constraints,
+                    snnMinSim = cfg.snnMinSim,
+                    mergeEdgeThresh = cfg.assignThreshold,
+                    samePhotoAllowSim = cfg.samePhotoAllowSim,
+                    eventBurstBonus = cfg.eventBurstBonus
                 )
+                val tmpToReal = HashMap<Long, Long>()
+                val offset = graphFaces.size - pool.size
+                for (i in pool.indices) {
+                    val cf = pool[i]
+                    val lb = out[offset + i]
+                    val realPid = if (lb >= 0L) {
+                        lb
+                    } else {
+                        tmpToReal.getOrPut(lb) {
+                            val newPid = personDao.insertPerson(PersonEntity())
+                            personMap[newPid] = PersonEntity(personId = newPid)
+                            newPid
+                        }
+                    }
+                    seededByPerson.getOrPut(realPid) { mutableListOf() }.add(cf.copy(personId = realPid))
+                }
+            }
+
+            // Stage 1: Clean photo cores
+            runGraphStage(stage1PhotoAuto)
+
+            // Stage 1b: Attach good video faces to Stage-1 cores; cluster remaining standalone video cores
+            var clusterPersons = seededByPerson.map { (pid, list) ->
+                MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, list)
             }.toMutableList()
+            val unmatchedVideoCores = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
+            for (cf in stage1bVideoAuto.sortedByDescending { it.qualityScore }) {
+                val match = MultiAnchorClusteringCore.findBestMatchingPerson(
+                    embedding = cf.embedding,
+                    persons = clusterPersons,
+                    blockedPersonIds = constraints[cf.faceId].orEmpty(),
+                    threshold = cfg.assignThreshold,
+                    candMediaStoreId = cf.mediaStoreId,
+                    candIsVideo = true,
+                    candDateTakenMs = cf.dateTakenMs,
+                    samePhotoAllowSim = cfg.samePhotoAllowSim,
+                    marginMin = cfg.marginMin,
+                    eventBurstBonus = cfg.eventBurstBonus
+                )
+                if (match != null) {
+                    seededByPerson.getOrPut(match) { mutableListOf() }.add(cf.copy(personId = match))
+                } else {
+                    unmatchedVideoCores.add(cf)
+                }
+            }
+            if (unmatchedVideoCores.isNotEmpty()) {
+                runGraphStage(unmatchedVideoCores)
+            }
 
-            val sortedToAssign = toAssign.sortedByDescending { it.qualityScore }
-            val pendingUpdatesByPerson = HashMap<Long, MutableList<Long>>()
-
-            for (cf in sortedToAssign) {
-                val blocked = constraints[cf.faceId].orEmpty()
+            // Stage 2: Attach low-quality photo/video faces safely with margin gate
+            clusterPersons = seededByPerson.map { (pid, list) ->
+                MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, list)
+            }.toMutableList()
+            for (cf in stage2LowQAuto.sortedByDescending { it.qualityScore }) {
                 val matchedId = MultiAnchorClusteringCore.findBestMatchingPerson(
                     embedding = cf.embedding,
                     persons = clusterPersons,
-                    blockedPersonIds = blocked,
-                    threshold = strictness.assignThreshold
+                    blockedPersonIds = constraints[cf.faceId].orEmpty(),
+                    threshold = cfg.assignThreshold,
+                    candMediaStoreId = cf.mediaStoreId,
+                    candIsVideo = cf.isVideo,
+                    candDateTakenMs = cf.dateTakenMs,
+                    samePhotoAllowSim = cfg.samePhotoAllowSim,
+                    marginMin = cfg.marginMin,
+                    eventBurstBonus = cfg.eventBurstBonus
                 )
                 val targetId = matchedId ?: run {
                     val newPid = personDao.insertPerson(PersonEntity())
                     personMap[newPid] = PersonEntity(personId = newPid)
                     newPid
                 }
-
-                pendingUpdatesByPerson.getOrPut(targetId) { mutableListOf() }.add(cf.faceId)
                 val list = seededByPerson.getOrPut(targetId) { mutableListOf() }
                 list.add(cf.copy(personId = targetId))
-                val idx = clusterPersons.indexOfFirst { it.personId == targetId }
-                val anchors = MultiAnchorClusteringCore.selectDiverseAnchors(list)
-                if (idx >= 0) {
-                    clusterPersons[idx] = clusterPersons[idx].copy(anchors = anchors)
-                } else {
-                    clusterPersons.add(
-                        MultiAnchorClusteringCore.ClusterPerson(
-                            personId = targetId,
-                            isNamed = personMap[targetId]?.name != null,
-                            anchors = anchors
-                        )
-                    )
+                if (matchedId == null) {
+                    clusterPersons.add(MultiAnchorClusteringCore.buildClusterPerson(targetId, false, list))
                 }
             }
 
-            for ((targetId, faceIds) in pendingUpdatesByPerson) {
-                faceIds.chunked(500).forEach { chunk ->
+            // Persist all auto assignments
+            for ((targetId, list) in seededByPerson) {
+                val autoIds = list.filter { !it.isLockedAssignment }.map { it.faceId }
+                autoIds.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
                     faceDao.updateFacesAssignment(chunk, targetId, FaceEntity.SOURCE_AUTO)
                 }
             }
 
-            mergeCloseUnnamedClusters(clusterPersons, seededByPerson, constraints, strictness.mergeThreshold)
+            // Final spherical average-linkage cluster merge pass
+            val finalPersons = seededByPerson.map { (pid, list) ->
+                MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, list)
+            }.toMutableList()
+            mergeCloseUnnamedClusters(finalPersons, seededByPerson, constraints, cfg.mergeThreshold, cfg.samePhotoAllowSim)
             personDao.deleteEmptyUnnamedPersons()
         }
+    }
+
+    suspend fun getSamePhotoDuplicates(modelVersion: Int): List<SamePhotoDuplicateItem> =
+        withContext(Dispatchers.Default) {
+            val dao = mediaDao ?: return@withContext emptyList()
+            val mediaById = dao.getAllSnapshot().filter { !it.isVideo }.associateBy { it.mediaStoreId }
+            val personsById = personDao.getAllPersons().associateBy { it.personId }
+            val cfg = ModelClusterThresholds.forModel(modelVersion, StrictnessLevel.BALANCED)
+
+            val grouped = faceDao.getAllActiveFaces()
+                .filter { it.modelVersion == modelVersion && it.personId != null && it.mediaStoreId in mediaById }
+                .groupBy { it.mediaStoreId to it.personId!! }
+                .filter { it.value.size >= 2 }
+
+            grouped.mapNotNull { (key, faces) ->
+                val (mid, pid) = key
+                val media = mediaById[mid] ?: return@mapNotNull null
+                val embs = faces.mapNotNull { it.embedding?.let { b -> EmbeddingCodec.decode(b) } }
+                if (embs.size < 2) return@mapNotNull null
+                var minSim = 1f
+                for (i in embs.indices) {
+                    for (j in (i + 1) until embs.size) {
+                        val s = EdgeFaceEmbedder.cosineSimilarity(embs[i], embs[j])
+                        if (s < minSim) minSim = s
+                    }
+                }
+                SamePhotoDuplicateItem(
+                    mediaStoreId = mid,
+                    contentUri = media.contentUri,
+                    displayName = media.displayName,
+                    personId = pid,
+                    personName = personsById[pid]?.name ?: "Person #$pid",
+                    faceIds = faces.map { it.faceId },
+                    minSimilarity = minSim,
+                    likelyCollage = minSim >= cfg.samePhotoAllowSim
+                )
+            }.sortedBy { it.minSimilarity }
+        }
+
+    suspend fun getSmartPairSuggestions(
+        strictness: StrictnessLevel,
+        modelVersion: Int,
+        limit: Int = 15
+    ): List<SmartPairSuggestion> = withContext(Dispatchers.Default) {
+        val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
+        val mediaMeta = loadMediaMeta()
+        val mediaUriMap = mediaDao?.getAllSnapshot()?.associate { it.mediaStoreId to it.contentUri }.orEmpty()
+        val personsById = personDao.getAllPersons().associateBy { it.personId }
+        val constraints = faceDao.getAllNegativeConstraints()
+            .groupBy({ it.faceId }, { it.blockedPersonId })
+            .mapValues { it.value.toSet() }
+
+        val byPerson = faceDao.getAllActiveFaces()
+            .mapNotNull { toClusterFace(it, modelVersion, mediaMeta) }
+            .filter { it.personId != null }
+            .groupBy { it.personId!! }
+
+        val pids = byPerson.keys.sortedByDescending { byPerson[it]?.size ?: 0 }.take(300)
+        if (pids.size < 2) return@withContext emptyList()
+
+        val centroids = HashMap<Long, FloatArray>()
+        val covers = HashMap<Long, String?>()
+        for (pid in pids) {
+            val list = byPerson[pid].orEmpty()
+            MultiAnchorClusteringCore.computeWeightedCentroid(list)?.let { centroids[pid] = it }
+            val best = list.maxByOrNull { it.qualityScore }
+            covers[pid] = best?.let { mediaUriMap[it.mediaStoreId] }
+        }
+
+        val lowT = max(0.30f, cfg.assignThreshold - 0.10f)
+        val highT = min(0.85f, cfg.mergeThreshold + 0.06f)
+        val scored = ArrayList<Pair<Float, SmartPairSuggestion>>()
+
+        for (i in pids.indices) {
+            val pa = pids[i]
+            val ca = centroids[pa] ?: continue
+            val fa = byPerson[pa].orEmpty()
+            for (j in (i + 1) until pids.size) {
+                val pb = pids[j]
+                val cb = centroids[pb] ?: continue
+                val sim = EdgeFaceEmbedder.cosineSimilarity(ca, cb)
+                if (sim < lowT || sim > highT) continue
+                val fb = byPerson[pb].orEmpty()
+                if (fa.any { pb in constraints[it.faceId].orEmpty() } || fb.any { pa in constraints[it.faceId].orEmpty() }) continue
+                if (MultiAnchorClusteringCore.clustersViolateSamePhoto(fa, fb, cfg.samePhotoAllowSim)) continue
+                val impact = sim * (1f + ln(max(1, fa.size * fb.size).toDouble()).toFloat())
+                scored.add(
+                    impact to SmartPairSuggestion(
+                        personA = pa,
+                        nameA = personsById[pa]?.name ?: "Person #$pa",
+                        countA = fa.size,
+                        coverUriA = covers[pa],
+                        personB = pb,
+                        nameB = personsById[pb]?.name ?: "Person #$pb",
+                        countB = fb.size,
+                        coverUriB = covers[pb],
+                        similarity = sim
+                    )
+                )
+            }
+        }
+        scored.sortedByDescending { it.first }.take(limit).map { it.second }
     }
 
     private suspend fun mergeCloseUnnamedClusters(
         clusterPersons: MutableList<MultiAnchorClusteringCore.ClusterPerson>,
         facesByPerson: MutableMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>,
         constraints: Map<Long, Set<Long>>,
-        mergeThreshold: Float
+        mergeThreshold: Float,
+        samePhotoAllowSim: Float
     ) {
         val activeMap = clusterPersons.associateBy { it.personId }.toMutableMap()
         val ids = activeMap.keys.toList()
@@ -682,15 +1163,20 @@ class FaceClusteringManager(
                 val conflict = facesA.any { idB in constraints[it.faceId].orEmpty() } ||
                     facesB.any { idA in constraints[it.faceId].orEmpty() }
                 if (conflict) continue
+                if (MultiAnchorClusteringCore.clustersViolateSamePhoto(facesA, facesB, samePhotoAllowSim)) continue
 
-                var bestPairSim = -1f
-                for (a in currentA.anchors.take(6)) {
-                    for (b in pB.anchors.take(6)) {
-                        val sim = EdgeFaceEmbedder.cosineSimilarity(a.embedding, b.embedding)
-                        if (sim > bestPairSim) bestPairSim = sim
+                // Average-linkage over top-3 anchor pairs eliminates single-outlier snowballing
+                val pairSims = ArrayList<Float>(25)
+                for (a in currentA.anchors.take(5)) {
+                    for (b in pB.anchors.take(5)) {
+                        pairSims.add(EdgeFaceEmbedder.cosineSimilarity(a.embedding, b.embedding))
                     }
                 }
-                if (bestPairSim >= mergeThreshold) {
+                pairSims.sortDescending()
+                val topCount = min(3, pairSims.size)
+                val avgTop = if (topCount > 0) pairSims.take(topCount).sum() / topCount else -1f
+
+                if (avgTop >= mergeThreshold) {
                     val target = if (pB.isNamed && !currentA.isNamed) idB else idA
                     val source = if (target == idA) idB else idA
                     faceDao.reassignAllPersonFaces(listOf(source), target)
@@ -703,10 +1189,10 @@ class FaceClusteringManager(
                     facesByPerson[target] = combined
                     facesByPerson.remove(source)
                     activeMap.remove(source)
-                    activeMap[target] = MultiAnchorClusteringCore.ClusterPerson(
-                        personId = target,
-                        isNamed = (activeMap[target]?.isNamed == true),
-                        anchors = MultiAnchorClusteringCore.selectDiverseAnchors(combined)
+                    activeMap[target] = MultiAnchorClusteringCore.buildClusterPerson(
+                        target,
+                        activeMap[target]?.isNamed == true,
+                        combined
                     )
                     if (target == idB) break
                 }
@@ -714,36 +1200,19 @@ class FaceClusteringManager(
         }
     }
 
-    private suspend fun buildClusterPersons(modelVersion: Int): List<MultiAnchorClusteringCore.ClusterPerson> {
+    private suspend fun buildClusterPersons(
+        modelVersion: Int,
+        mediaMeta: Map<Long, Pair<Boolean, Long>>
+    ): List<MultiAnchorClusteringCore.ClusterPerson> {
         val allPersons = personDao.getAllPersons()
         val allFaces = faceDao.getAllActiveFaces()
         val byPerson = allFaces.filter { it.personId != null && it.modelVersion == modelVersion }
             .groupBy { it.personId!! }
         return allPersons.mapNotNull { p ->
-            val clusterFaces = byPerson[p.personId].orEmpty().mapNotNull { toClusterFace(it, modelVersion) }
-            if (clusterFaces.isEmpty() && p.name == null) {
-                null
-            } else {
-                MultiAnchorClusteringCore.ClusterPerson(
-                    personId = p.personId,
-                    isNamed = p.name != null,
-                    anchors = MultiAnchorClusteringCore.selectDiverseAnchors(clusterFaces)
-                )
-            }
+            val clusterFaces = byPerson[p.personId].orEmpty().mapNotNull { toClusterFace(it, modelVersion, mediaMeta) }
+            if (clusterFaces.isEmpty() && p.name == null) null
+            else MultiAnchorClusteringCore.buildClusterPerson(p.personId, p.name != null, clusterFaces)
         }
-    }
-
-    private fun toClusterFace(f: FaceEntity, modelVersion: Int): MultiAnchorClusteringCore.ClusterFace? {
-        if (f.modelVersion != modelVersion) return null
-        val emb = f.embedding?.let { EmbeddingCodec.decode(it) } ?: return null
-        return MultiAnchorClusteringCore.ClusterFace(
-            faceId = f.faceId,
-            embedding = emb,
-            qualityScore = f.qualityScore,
-            personId = f.personId,
-            isLockedAssignment = f.assignmentSource != FaceEntity.SOURCE_AUTO,
-            isIgnored = f.isIgnored
-        )
     }
 
     private companion object {

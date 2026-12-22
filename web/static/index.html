@@ -440,6 +440,28 @@
     </div>
   </div>
 
+  <div class="dialog-backdrop" id="samePhotoDialog">
+    <div class="dialog" style="max-width:680px">
+      <h3>Same-Photo Duplicate People</h3>
+      <p id="samePhotoSub" style="font-size:13px;color:var(--muted)">Inspect photos where 2+ faces share the same person. High similarity may be an edited collage or mirror selfie; low similarity is likely 2 different people.</p>
+      <div id="samePhotoList" style="display:flex;flex-direction:column;gap:10px;max-height:420px;overflow-y:auto"></div>
+      <div style="display:flex;justify-content:flex-end">
+        <button class="btn" id="closeSamePhotoBtn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="pairReviewDialog">
+    <div class="dialog" style="max-width:520px">
+      <h3>Smart Review — Are these the same person?</h3>
+      <p id="pairReviewSub" style="font-size:13px;color:var(--muted)">Highest-impact borderline cluster pairs first.</p>
+      <div id="pairReviewBody"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+        <button class="btn" id="closePairReviewBtn">Close</button>
+      </div>
+    </div>
+  </div>
+
   <div class="snackbar" id="snackbar">
     <span id="snackbarText"></span>
     <button class="undo-btn" id="snackbarUndo" style="display:none">UNDO</button>
@@ -964,7 +986,7 @@
               </div>
               <div style="display:flex;gap:8px">
                 <button class="btn" id="reclusterBtn">↻ Re-cluster</button>
-                <button class="btn ${scan.running ? "" : "btn-primary"}" id="cardScanBtn">${scan.running ? "⏸ Pause" : "▶ Scan"}</button>
+                <button class="btn ${scan.running ? "" : (prog.pending > 0 ? "btn-primary" : "")}" id="cardScanBtn">${scan.running ? "⏸ Pause" : (prog.pending > 0 ? `▶ Scan (${prog.pending})` : "✓ Synced")}</button>
               </div>
             </div>
             <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
@@ -977,6 +999,8 @@
               ${["extreme","balanced"].map(md => `<button class="chip ${s.model_mode===md?"active":""}" data-mode="${md}">${md==="extreme"?"SCRFD-10G":"SCRFD-2.5G"}</button>`).join("")}
               <button class="chip ${s.hide_single?"active":""}" id="hideSingleBtn">Hide 1-photo</button>
               <button class="chip" id="reviewSingleBtn">Review 1-photo</button>
+              <button class="chip" id="samePhotoReviewBtn">👥 Same-photo</button>
+              <button class="chip" id="pairReviewBtn">✨ Smart Review</button>
               <button class="chip ${state.showHiddenPeople?"active":""}" id="showHiddenBtn">Show hidden</button>
               <button class="chip ${state.peopleSort==="photos"?"active":""}" data-psort="photos">Most items</button>
               <button class="chip ${state.peopleSort==="name"?"active":""}" data-psort="name">A–Z</button>
@@ -1001,6 +1025,8 @@
         $("hideSingleBtn").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ hide_single: !s.hide_single }) }); await refreshOverview(); render(); };
         $("showHiddenBtn").onclick = () => { state.showHiddenPeople = !state.showHiddenPeople; render(true); };
         root.querySelectorAll("[data-psort]").forEach(el => el.onclick = () => { state.peopleSort = el.dataset.psort; render(true); });
+        $("samePhotoReviewBtn").onclick = openSamePhotoReview;
+        $("pairReviewBtn").onclick = openPairReview;
         $("reviewSingleBtn").onclick = async () => {
           const rows = await api("/api/people/single-review");
           $("singleReviewGrid").innerHTML = rows.length
@@ -1230,11 +1256,18 @@
     $("cancelScanPickerBtn").onclick = () => $("scanPickerDialog").classList.remove("open");
     $("confirmScanPickerBtn").onclick = async () => {
       $("scanPickerDialog").classList.remove("open");
-      await api("/api/scan/start", { method: "POST", body: JSON.stringify(scanPickerState) });
-      showSnackbar(`Started ${scanPickerState.recognizer_profile === "fast_mbf" ? "Fast (w600k_mbf)" : "Extreme (AdaFace IR-101)"} scan`);
-      state.tab = "people";
+      const res = await api("/api/scan/start", { method: "POST", body: JSON.stringify(scanPickerState) });
       await refreshOverview();
+      const prog = state.overview.progress || {};
+      const scan = state.overview.scan || {};
+      if (!scan.running && (prog.pending || 0) === 0 && !res.started) {
+        showSnackbar("All items already scanned! Use Settings → Full Rescan or switch recognizer model.");
+      } else {
+        showSnackbar(`Started ${scanPickerState.recognizer_profile === "fast_mbf" ? "Fast (w600k_mbf)" : "Extreme (AdaFace IR-101)"} scan`);
+      }
+      state.tab = "people";
       render();
+      setTimeout(async () => { await refreshOverview(); render(true); }, 600);
     };
 
     function applyViewerTransform() {
@@ -1469,6 +1502,120 @@
       await refreshOverview(); await renderViewer();
     };
     $("closeSingleReviewBtn").onclick = () => $("singleReviewDialog").classList.remove("open");
+    $("closeSamePhotoBtn").onclick = () => $("samePhotoDialog").classList.remove("open");
+    $("closePairReviewBtn").onclick = () => $("pairReviewDialog").classList.remove("open");
+
+    async function openSamePhotoReview() {
+      const items = await api("/api/people/same-photo-review");
+      $("samePhotoSub").textContent = items.length
+        ? `${items.length} still photo(s) have 2+ faces grouped as the same person (lowest similarity first).`
+        : "No same-photo duplicate people found!";
+      const listEl = $("samePhotoList");
+      listEl.innerHTML = items.map((it, idx) => `
+        <div class="folder-item" style="flex-direction:column;align-items:stretch;gap:8px;padding:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div>
+              <strong>${esc(it.person_name)}</strong>
+              <span style="font-size:12px;color:var(--muted)"> • ${esc(it.file_name)}</span>
+            </div>
+            <span class="chip" style="pointer-events:none;background:${it.likely_collage ? "rgba(34,197,94,.2)" : "rgba(239,68,68,.2)"};color:${it.likely_collage ? "var(--green)" : "#f87171"}">
+              ${Math.round(it.min_similarity * 100)}% • ${it.likely_collage ? "Collage/Mirror likely" : "Likely wrong merge"}
+            </span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <img src="/thumb/${it.media_id}" style="height:86px;border-radius:10px;object-fit:cover;cursor:pointer" data-sp-open="${it.media_id}" alt="photo"/>
+            ${it.faces.map(f => `<img src="/face/${f.face_id}" style="width:64px;height:64px;border-radius:50%;object-fit:cover;border:2px solid var(--border)" alt="face"/>`).join("")}
+            <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" data-sp-confirm="${idx}">✓ Same (Keep)</button>
+              <button class="btn btn-sm btn-danger" data-sp-split="${idx}">✕ Split & Block</button>
+            </div>
+          </div>
+        </div>
+      `).join("") || `<p style="font-size:13px;color:var(--muted)">Clean! Zero same-photo duplicate people.</p>`;
+
+      listEl.querySelectorAll("[data-sp-open]").forEach(el => {
+        el.onclick = () => {
+          const mid = +el.dataset.spOpen;
+          $("samePhotoDialog").classList.remove("open");
+          openViewer([{ media_id: mid, file_name: "", is_video: 0 }], mid);
+        };
+      });
+      listEl.querySelectorAll("[data-sp-confirm]").forEach(btn => {
+        btn.onclick = async () => {
+          const it = items[+btn.dataset.spConfirm];
+          await api("/api/faces/confirm", { method: "POST", body: JSON.stringify({ face_ids: it.faces.map(f => f.face_id) }) });
+          showSnackbar("Confirmed as same person (collage/mirror)");
+          await openSamePhotoReview();
+        };
+      });
+      listEl.querySelectorAll("[data-sp-split]").forEach(btn => {
+        btn.onclick = async () => {
+          const it = items[+btn.dataset.spSplit];
+          const secondFace = it.faces[1];
+          await api("/api/faces/split", { method: "POST", body: JSON.stringify({ face_ids: [secondFace.face_id], old_person_id: it.person_id, new_name: "" }) });
+          showSnackbar("Split into separate person & blocked!");
+          await refreshOverview();
+          await openSamePhotoReview();
+        };
+      });
+      $("samePhotoDialog").classList.add("open");
+    }
+
+    let pairReviewQueue = [];
+    let pairReviewIdx = 0;
+    function renderCurrentPair() {
+      const body = $("pairReviewBody");
+      if (pairReviewIdx >= pairReviewQueue.length) {
+        body.innerHTML = `<p style="font-size:14px;color:var(--muted);padding:16px 0">All done! No more high-impact borderline pairs right now.</p>`;
+        return;
+      }
+      const p = pairReviewQueue[pairReviewIdx];
+      $("pairReviewSub").textContent = `Pair ${pairReviewIdx + 1} of ${pairReviewQueue.length} • ${Math.round(p.similarity * 100)}% match`;
+      body.innerHTML = `
+        <div style="display:flex;justify-content:center;align-items:center;gap:24px;padding:16px 0">
+          <div style="text-align:center">
+            <img src="/face/${p.cover_face_a}" style="width:104px;height:104px;border-radius:50%;object-fit:cover;border:3px solid var(--accent)"/>
+            <div style="font-weight:700;margin-top:6px">${esc(p.name_a)}</div>
+            <div style="font-size:12px;color:var(--muted)">${p.count_a} faces</div>
+          </div>
+          <div style="font-size:22px;color:var(--muted)">?</div>
+          <div style="text-align:center">
+            <img src="/face/${p.cover_face_b}" style="width:104px;height:104px;border-radius:50%;object-fit:cover;border:3px solid var(--accent)"/>
+            <div style="font-weight:700;margin-top:6px">${esc(p.name_b)}</div>
+            <div style="font-size:12px;color:var(--muted)">${p.count_b} faces</div>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap">
+          <button class="btn btn-primary" id="prYesBtn">✓ Yes, Same (${p.count_a + p.count_b})</button>
+          <button class="btn btn-danger" id="prNoBtn">✕ Different</button>
+          <button class="btn" id="prSkipBtn">Skip</button>
+        </div>
+      `;
+      $("prYesBtn").onclick = async () => {
+        const res = await api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [p.person_b], target_id: p.person_a }) });
+        showSnackbar(`Merged! (+${res.auto_pulled_count || 0} pulled)`);
+        pairReviewIdx++;
+        renderCurrentPair();
+        await refreshOverview();
+      };
+      $("prNoBtn").onclick = async () => {
+        await api("/api/people/pair-reject", { method: "POST", body: JSON.stringify({ person_a: p.person_a, person_b: p.person_b }) });
+        showSnackbar("Marked as different people");
+        pairReviewIdx++;
+        renderCurrentPair();
+      };
+      $("prSkipBtn").onclick = () => {
+        pairReviewIdx++;
+        renderCurrentPair();
+      };
+    }
+
+    async function openPairReview() {
+      pairReviewQueue = await api("/api/people/pair-review");
+      pairReviewIdx = 0;
+      renderCurrentPair();
+      $("pairReviewDialog").classList.add("open");
+    }
 
     // Viewer mouse wheel zoom + drag pan + double-click toggle
     (() => {

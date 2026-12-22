@@ -76,7 +76,9 @@ import androidx.compose.ui.unit.dp
 import androidx.work.WorkInfo
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.djgallery.app.ai.SamePhotoDuplicateItem
 import com.djgallery.app.ai.ScanMetrics
+import com.djgallery.app.ai.SmartPairSuggestion
 import com.djgallery.app.data.local.IndexProgressRow
 import com.djgallery.app.data.local.PersonSummaryRow
 import com.djgallery.app.data.prefs.GallerySettings
@@ -112,11 +114,22 @@ fun PeopleScreen(
     onToggleMinPhotosFilter: (Int) -> Unit,
     onPersonClick: (PersonSummaryRow) -> Unit,
     onMergePeople: (List<Long>, Long) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    samePhotoDuplicates: List<SamePhotoDuplicateItem> = emptyList(),
+    smartPairQueue: List<SmartPairSuggestion> = emptyList(),
+    onOpenSamePhotoReview: () -> Unit = {},
+    onConfirmSamePhoto: (SamePhotoDuplicateItem) -> Unit = {},
+    onSplitSamePhoto: (SamePhotoDuplicateItem) -> Unit = {},
+    onOpenSmartPairReview: () -> Unit = {},
+    onAcceptSmartPair: (Long, Long) -> Unit = { _, _ -> },
+    onRejectSmartPair: (Long, Long) -> Unit = { _, _ -> }
 ) {
     var selectedPersonIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var showUnreviewedSheet by remember { mutableStateOf(false) }
     var showScanSetupDialog by remember { mutableStateOf(false) }
+    var showSamePhotoSheet by remember { mutableStateOf(false) }
+    var showSmartPairDialog by remember { mutableStateOf(false) }
+    var pairIdx by remember { mutableStateOf(0) }
     val mergeMode = selectedPersonIds.isNotEmpty()
     val context = LocalContext.current
 
@@ -211,7 +224,16 @@ fun PeopleScreen(
                         onFlipTtaChange = onFlipTtaChange,
                         onIncludeVideosChange = onIncludeVideosChange,
                         onToggleMinPhotosFilter = onToggleMinPhotosFilter,
-                        onOpenUnreviewed = { showUnreviewedSheet = true }
+                        onOpenUnreviewed = { showUnreviewedSheet = true },
+                        onOpenSamePhoto = {
+                            onOpenSamePhotoReview()
+                            showSamePhotoSheet = true
+                        },
+                        onOpenSmartPair = {
+                            pairIdx = 0
+                            onOpenSmartPairReview()
+                            showSmartPairDialog = true
+                        }
                     )
                 }
 
@@ -321,6 +343,124 @@ fun PeopleScreen(
                 onFlipTtaChange(flipTta)
                 onIncludeVideosChange(includeVideos)
                 onStartScan()
+            }
+        )
+    }
+
+    if (showSamePhotoSheet) {
+        ModalBottomSheet(onDismissRequest = { showSamePhotoSheet = false }) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Text("Same-Photo Duplicate People", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (samePhotoDuplicates.isEmpty()) "No same-photo duplicates found!"
+                    else "${samePhotoDuplicates.size} photo(s) have 2+ faces grouped as the same person.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                samePhotoDuplicates.take(20).forEach { item ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Text(
+                                text = "${item.personName} • ${(item.minSimilarity * 100).toInt()}% • ${if (item.likelyCollage) "Collage/Mirror likely" else "Likely wrong merge"}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(item.displayName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { onConfirmSamePhoto(item) }, modifier = Modifier.weight(1f)) {
+                                    Text("Same (Keep)")
+                                }
+                                Button(onClick = { onSplitSamePhoto(item) }, modifier = Modifier.weight(1f)) {
+                                    Text("Split & Block")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSmartPairDialog) {
+        val current = smartPairQueue.getOrNull(pairIdx)
+        AlertDialog(
+            onDismissRequest = { showSmartPairDialog = false },
+            title = { Text("Are these the same person?") },
+            text = {
+                if (current == null) {
+                    Text("No more high-impact borderline pairs right now!")
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "${(current.similarity * 100).toInt()}% match",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                AsyncImage(
+                                    model = current.coverUriA,
+                                    contentDescription = current.nameA,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(84.dp).clip(CircleShape)
+                                )
+                                Text(current.nameA, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${current.countA} faces", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                AsyncImage(
+                                    model = current.coverUriB,
+                                    contentDescription = current.nameB,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(84.dp).clip(CircleShape)
+                                )
+                                Text(current.nameB, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${current.countB} faces", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (current != null) {
+                    Button(onClick = { onAcceptSmartPair(current.personA, current.personB) }) {
+                        Text("Yes, Same")
+                    }
+                } else {
+                    Button(onClick = { showSmartPairDialog = false }) { Text("Done") }
+                }
+            },
+            dismissButton = {
+                if (current != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = { onRejectSmartPair(current.personA, current.personB) }) {
+                            Text("Different")
+                        }
+                        TextButton(onClick = { pairIdx++ }) {
+                            Text("Skip")
+                        }
+                    }
+                }
             }
         )
     }
@@ -537,7 +677,9 @@ private fun OfflineAiStatusCard(
     onFlipTtaChange: (Boolean) -> Unit,
     onIncludeVideosChange: (Boolean) -> Unit,
     onToggleMinPhotosFilter: (Int) -> Unit,
-    onOpenUnreviewed: () -> Unit
+    onOpenUnreviewed: () -> Unit,
+    onOpenSamePhoto: () -> Unit,
+    onOpenSmartPair: () -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -688,6 +830,16 @@ private fun OfflineAiStatusCard(
                         label = { Text("Review ($singlePhotoCount)") }
                     )
                 }
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenSamePhoto,
+                    label = { Text("Same-photo") }
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenSmartPair,
+                    label = { Text("Smart Review") }
+                )
             }
 
             Text(

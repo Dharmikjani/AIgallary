@@ -30,7 +30,8 @@ class DJGalleryApplication : Application(), ImageLoaderFactory {
     val clusteringManager: FaceClusteringManager by lazy {
         FaceClusteringManager(
             faceDao = database.faceDao(),
-            personDao = database.personDao()
+            personDao = database.personDao(),
+            mediaDao = database.mediaDao()
         )
     }
 

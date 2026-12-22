@@ -148,7 +148,43 @@ class FaceEngine(
         emb: EdgeFaceEmbedder,
         videoTimestampMs: Long?
     ): List<Pair<FaceEntity, FloatArray>> {
-        val detections = det.detect(rgbImage, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
+        var detections = det.detect(rgbImage, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
+        // Smart Zoom Pass (2-Step Detection): only for confirmed group photos (>= 3 faces)
+        // Run 2x2 overlapping tiles (55% size) to catch tiny back-row faces without slowing normal photos.
+        if (videoTimestampMs == null && detections.size >= 3 && max(rgbImage.width, rgbImage.height) >= 800) {
+            val iw = rgbImage.width
+            val ih = rgbImage.height
+            val tw = (iw * 0.55f).roundToInt().coerceAtLeast(1)
+            val th = (ih * 0.55f).roundToInt().coerceAtLeast(1)
+            val offsets = listOf(
+                0 to 0,
+                max(0, iw - tw) to 0,
+                0 to max(0, ih - th),
+                max(0, iw - tw) to max(0, ih - th)
+            )
+            val combined = ArrayList<DetectedFace>(detections)
+            for ((ox, oy) in offsets) {
+                val tilePixels = IntArray(tw * th)
+                for (row in 0 until th) {
+                    System.arraycopy(rgbImage.argbPixels, (oy + row) * iw + ox, tilePixels, row * tw, tw)
+                }
+                val tileBuf = RgbImageBuffer(tw, th, tilePixels)
+                val tileDets = det.detect(tileBuf, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
+                for (td in tileDets) {
+                    combined.add(
+                        DetectedFace(
+                            left = (td.left + ox).coerceIn(0f, iw.toFloat()),
+                            top = (td.top + oy).coerceIn(0f, ih.toFloat()),
+                            right = (td.right + ox).coerceIn(0f, iw.toFloat()),
+                            bottom = (td.bottom + oy).coerceIn(0f, ih.toFloat()),
+                            score = td.score,
+                            keypoints = td.keypoints.map { kp -> FacePoint(kp.x + ox, kp.y + oy) }
+                        )
+                    )
+                }
+            }
+            detections = applyFaceNms(combined, 0.40f)
+        }
         val w = rgbImage.width.toFloat()
         val h = rgbImage.height.toFloat()
         val results = ArrayList<Pair<FaceEntity, FloatArray>>(detections.size)
@@ -615,6 +651,26 @@ class FaceEngine(
             val areaA = max(0f, aRight - aLeft) * max(0f, aBottom - aTop)
             val areaB = max(0f, bRight - bLeft) * max(0f, bBottom - bTop)
             return inter / max(1e-6f, areaA + areaB - inter)
+        }
+
+        private fun applyFaceNms(boxes: List<DetectedFace>, iouThreshold: Float): List<DetectedFace> {
+            if (boxes.size <= 1) return boxes
+            val sorted = boxes.sortedByDescending { it.score }
+            val suppressed = BooleanArray(sorted.size)
+            val kept = ArrayList<DetectedFace>(sorted.size)
+            for (i in sorted.indices) {
+                if (suppressed[i]) continue
+                val a = sorted[i]
+                kept.add(a)
+                for (j in (i + 1) until sorted.size) {
+                    if (suppressed[j]) continue
+                    val b = sorted[j]
+                    if (boxIou(a.left, a.top, a.right, a.bottom, b.left, b.top, b.right, b.bottom) > iouThreshold) {
+                        suppressed[j] = true
+                    }
+                }
+            }
+            return kept
         }
 
         /**

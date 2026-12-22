@@ -1,15 +1,22 @@
+import math
 import sqlite3
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from ai_engine import cosine_similarity
+from ai_engine import cosine_similarity, l2_normalize
 from config import (
+    CORE_PHOTO_MIN_QUALITY,
+    CORE_VIDEO_MIN_QUALITY,
+    EVENT_BURST_WINDOW_MS,
     MAX_ANCHORS_PER_PERSON,
     MAX_LOCKED_ANCHORS,
     SIMILAR_WRONG_THRESHOLD,
-    STRICTNESS_LEVELS,
+    SNN_COS_WEIGHT,
+    SNN_JACCARD_WEIGHT,
+    SNN_TOP_K,
+    get_model_thresholds,
 )
 from db import decode_vec, delete_empty_unnamed_persons, now_ms
 
@@ -32,6 +39,9 @@ class ClusterFace:
     person_id: Optional[int]
     is_locked: bool
     is_ignored: bool
+    media_id: int = 0
+    is_video: bool = False
+    date_taken_ms: int = 0
 
 
 @dataclass
@@ -39,6 +49,24 @@ class ClusterPerson:
     person_id: int
     is_named: bool
     anchors: List[ClusterAnchor]
+    centroid: Optional[np.ndarray] = None
+    photo_media_ids: Optional[Set[int]] = None
+    photo_media_embs: Optional[Dict[int, List[np.ndarray]]] = None
+    media_times: Optional[List[int]] = None
+
+
+def compute_weighted_centroid(faces: List[ClusterFace]) -> Optional[np.ndarray]:
+    """Quality-weighted L2-normalized spherical mean prototype (vMF centroid)."""
+    active = [f for f in faces if not f.is_ignored]
+    if not active:
+        return None
+    acc = np.zeros_like(active[0].embedding, dtype=np.float32)
+    for f in active:
+        w = max(0.15, float(f.quality_score))
+        if f.is_locked:
+            w *= 1.5
+        acc += f.embedding * w
+    return l2_normalize(acc)
 
 
 def select_diverse_anchors(faces: List[ClusterFace]) -> List[ClusterAnchor]:
@@ -59,10 +87,10 @@ def select_diverse_anchors(faces: List[ClusterFace]) -> List[ClusterAnchor]:
         selected.append(ClusterAnchor(c.embedding, True, c.quality_score))
         used_ids.add(c.face_id)
 
-    # Tier 2: farthest-point diversity across quality-gated faces
+    # Tier 2: farthest-point diversity across quality-gated faces (prefer still photos over video frames)
     remaining = sorted(
         [f for f in active if f.face_id not in used_ids and (f.is_locked or f.quality_score >= MIN_ANCHOR_QUALITY)],
-        key=lambda f: f.quality_score,
+        key=lambda f: (0 if f.is_video else 1, f.quality_score),
         reverse=True,
     )
     if not selected and remaining:
@@ -77,7 +105,8 @@ def select_diverse_anchors(faces: List[ClusterFace]) -> List[ClusterAnchor]:
             max_sim = max(cosine_similarity(a.embedding, cand.embedding) for a in selected)
             if max_sim > DIVERSITY_MAX_SIM and not cand.is_locked:
                 continue
-            gain = (1.0 - max_sim) * 0.72 + cand.quality_score * 0.28
+            photo_bonus = 0.05 if not cand.is_video else 0.0
+            gain = (1.0 - max_sim) * 0.72 + cand.quality_score * 0.28 + photo_bonus
             if gain > best_score:
                 best_score = gain
                 best_idx = i
@@ -93,17 +122,84 @@ def select_diverse_anchors(faces: List[ClusterFace]) -> List[ClusterAnchor]:
     return selected
 
 
+def _build_cluster_person(pid: int, is_named: bool, faces: List[ClusterFace]) -> ClusterPerson:
+    photo_media_embs: Dict[int, List[np.ndarray]] = {}
+    media_times: List[int] = []
+    for f in faces:
+        if f.is_ignored:
+            continue
+        if f.date_taken_ms > 0:
+            media_times.append(f.date_taken_ms)
+        if not f.is_video and f.media_id > 0:
+            photo_media_embs.setdefault(f.media_id, []).append(f.embedding)
+    return ClusterPerson(
+        person_id=pid,
+        is_named=is_named,
+        anchors=select_diverse_anchors(faces),
+        centroid=compute_weighted_centroid(faces),
+        photo_media_ids=set(photo_media_embs.keys()),
+        photo_media_embs=photo_media_embs,
+        media_times=media_times[-40:],
+    )
+
+
+def _same_photo_violated(
+    cand_emb: np.ndarray,
+    cand_media_id: int,
+    cand_is_video: bool,
+    person: ClusterPerson,
+    same_photo_allow_sim: float,
+) -> bool:
+    """Smart Same-Photo Constraint: block siblings/friends in same photo unless very high sim (collage/mirror)."""
+    if cand_is_video or cand_media_id <= 0 or not person.photo_media_embs:
+        return False
+    other_embs = person.photo_media_embs.get(cand_media_id)
+    if not other_embs:
+        return False
+    return any(cosine_similarity(cand_emb, oe) < same_photo_allow_sim for oe in other_embs)
+
+
+def _clusters_violate_same_photo(
+    faces_a: List[ClusterFace],
+    faces_b: List[ClusterFace],
+    same_photo_allow_sim: float,
+) -> bool:
+    photos_a: Dict[int, List[np.ndarray]] = {}
+    for f in faces_a:
+        if not f.is_video and f.media_id > 0:
+            photos_a.setdefault(f.media_id, []).append(f.embedding)
+    if not photos_a:
+        return False
+    for fb in faces_b:
+        if fb.is_video or fb.media_id <= 0:
+            continue
+        embs_a = photos_a.get(fb.media_id)
+        if embs_a and any(cosine_similarity(ea, fb.embedding) < same_photo_allow_sim for ea in embs_a):
+            return True
+    return False
+
+
 def find_best_matching_person(
     embedding: np.ndarray,
     persons: List[ClusterPerson],
     blocked_person_ids: Set[int],
     threshold: float,
+    cand_media_id: int = 0,
+    cand_is_video: bool = False,
+    cand_date_ms: int = 0,
+    same_photo_allow_sim: float = 0.72,
+    margin_min: float = 0.0,
+    event_burst_bonus: float = 0.0,
 ) -> Optional[int]:
     best_pid: Optional[int] = None
-    best_score = threshold
+    best_score = -1.0
+    second_score = -1.0
+    best_is_locked = False
 
     for person in persons:
         if person.person_id in blocked_person_ids or not person.anchors:
+            continue
+        if _same_photo_violated(embedding, cand_media_id, cand_is_video, person, same_photo_allow_sim):
             continue
 
         s1 = s2 = s3 = -1.0
@@ -121,7 +217,8 @@ def find_best_matching_person(
 
         c2 = max(0.0, s2)
         c3 = max(0.0, s3)
-        if best_locked >= threshold:
+        used_locked = best_locked >= threshold
+        if used_locked:
             score = best_locked + (0.01 if person.is_named else 0.0)
         elif len(person.anchors) >= 3:
             score = s1 * 0.70 + c2 * 0.20 + c3 * 0.10
@@ -130,9 +227,26 @@ def find_best_matching_person(
         else:
             score = s1
 
+        # Gentle event-burst temporal bonus when taken within ±2 minutes in a different item
+        if event_burst_bonus > 0.0 and cand_date_ms > 0 and person.media_times:
+            if any(abs(cand_date_ms - t) <= EVENT_BURST_WINDOW_MS for t in person.media_times):
+                score += event_burst_bonus
+
         if score > best_score:
+            second_score = best_score
             best_score = score
             best_pid = person.person_id
+            best_is_locked = used_locked
+        elif score > second_score:
+            second_score = score
+
+    if best_pid is None or best_score < threshold:
+        return None
+
+    # Margin / ambiguity gate: avoid poisoning clusters when 2 people score nearly identically
+    if margin_min > 0.0 and not best_is_locked and best_score < threshold + 0.08:
+        if second_score >= threshold - 0.04 and (best_score - second_score) < margin_min:
+            return None
     return best_pid
 
 
@@ -143,12 +257,24 @@ def _load_constraints(conn: sqlite3.Connection) -> Dict[int, Set[int]]:
     return blocked
 
 
+def _load_cluster_rejections(conn: sqlite3.Connection) -> Set[Tuple[int, int]]:
+    pairs: Set[Tuple[int, int]] = set()
+    try:
+        for row in conn.execute("SELECT person_a, person_b FROM cluster_rejections"):
+            a, b = int(row["person_a"]), int(row["person_b"])
+            pairs.add((min(a, b), max(a, b)))
+    except sqlite3.OperationalError:
+        pass
+    return pairs
+
+
 def _row_to_cf(row: sqlite3.Row, model_version: int) -> Optional[ClusterFace]:
     if int(row["model_version"]) != model_version:
         return None
     emb = decode_vec(row["embedding"])
     if emb.size == 0:
         return None
+    keys = row.keys()
     return ClusterFace(
         face_id=int(row["face_id"]),
         embedding=emb,
@@ -156,12 +282,156 @@ def _row_to_cf(row: sqlite3.Row, model_version: int) -> Optional[ClusterFace]:
         person_id=int(row["person_id"]) if row["person_id"] is not None else None,
         is_locked=int(row["assignment_source"]) != 0,
         is_ignored=int(row["is_ignored"]) != 0,
+        media_id=int(row["media_id"]) if "media_id" in keys else 0,
+        is_video=bool(row["is_video"]) if "is_video" in keys else False,
+        date_taken_ms=int(row["date_taken_ms"] or 0) if "date_taken_ms" in keys else 0,
     )
 
 
-def _thresholds(strictness: str) -> Tuple[float, float]:
-    cfg = STRICTNESS_LEVELS.get(strictness, STRICTNESS_LEVELS["balanced"])
-    return float(cfg["assign"]), float(cfg["merge"])
+def _fetch_faces_with_media(conn: sqlite3.Connection, model_version: int) -> List[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT f.*, m.is_video, m.date_taken_ms
+        FROM faces f
+        INNER JOIN media_items m ON m.media_id = f.media_id
+        WHERE f.is_ignored = 0 AND f.model_version = ?
+        """,
+        (model_version,),
+    ).fetchall()
+
+
+def _build_snn_graph_and_chinese_whispers(
+    faces: List[ClusterFace],
+    seed_labels: List[int],
+    pinned_mask: List[bool],
+    blocked_map: Dict[int, Set[int]],
+    cluster_rejections: Set[Tuple[int, int]],
+    snn_min_sim: float,
+    merge_edge_thresh: float,
+    same_photo_allow_sim: float,
+    event_burst_bonus: float,
+    top_k: int = SNN_TOP_K,
+    iterations: int = 12,
+) -> List[int]:
+    """
+    Phase 2 SOTA Graph Clustering:
+    1) Chunked NumPy BLAS top-K cosine neighbor graph (memory-lean at 45k photos)
+    2) Shared Nearest Neighbors (SNN Jaccard) re-ranked affinity
+    3) Order-independent Chinese Whispers community detection honoring:
+       - Pinned user-confirmed / named identities
+       - Smart Same-Photo Constraint (blocks siblings, allows collages/mirrors)
+       - Negative constraints & cluster rejections
+    """
+    n = len(faces)
+    if n <= 1:
+        return list(seed_labels)
+
+    emb_dim = faces[0].embedding.shape[0]
+    mat = np.stack([f.embedding for f in faces], axis=0).astype(np.float32)
+    k = min(top_k, n - 1)
+
+    nbr_indices: List[np.ndarray] = []
+    nbr_sims: List[np.ndarray] = []
+    block_size = 256
+    for i0 in range(0, n, block_size):
+        i1 = min(n, i0 + block_size)
+        sims = mat[i0:i1] @ mat.T
+        for r in range(i1 - i0):
+            sims[r, i0 + r] = -1.0  # exclude self
+            row_s = sims[r]
+            if k < n - 1:
+                top_idx = np.argpartition(row_s, -k)[-k:]
+                top_idx = top_idx[np.argsort(row_s[top_idx])[::-1]]
+            else:
+                top_idx = np.argsort(row_s)[::-1]
+            nbr_indices.append(top_idx)
+            nbr_sims.append(row_s[top_idx])
+
+    nbr_sets: List[Set[int]] = [
+        {int(idx) for idx, s in zip(idxs, ss) if float(s) >= snn_min_sim}
+        for idxs, ss in zip(nbr_indices, nbr_sims)
+    ]
+
+    # Build weighted symmetric adjacency with SNN Jaccard re-ranking
+    adj: List[List[Tuple[int, float]]] = [[] for _ in range(n)]
+    for i in range(n):
+        fi = faces[i]
+        set_i = nbr_sets[i]
+        for idx_j, cos_s in zip(nbr_indices[i], nbr_sims[i]):
+            j = int(idx_j)
+            cs = float(cos_s)
+            if cs < snn_min_sim:
+                break
+            fj = faces[j]
+            # Smart Same-Photo Constraint
+            if (not fi.is_video and not fj.is_video and fi.media_id > 0 and fi.media_id == fj.media_id):
+                if cs < same_photo_allow_sim:
+                    continue
+            # Explicit face negative constraints against pinned seeds
+            if pinned_mask[j] and seed_labels[j] in blocked_map.get(fi.face_id, set()):
+                continue
+            if pinned_mask[i] and seed_labels[i] in blocked_map.get(fj.face_id, set()):
+                continue
+            if pinned_mask[i] and pinned_mask[j]:
+                a, b = seed_labels[i], seed_labels[j]
+                if (min(a, b), max(a, b)) in cluster_rejections:
+                    continue
+
+            set_j = nbr_sets[j]
+            union_sz = len(set_i | set_j)
+            jaccard = (len(set_i & set_j) / union_sz) if union_sz > 0 else 0.0
+            burst = (
+                event_burst_bonus
+                if (fi.media_id != fj.media_id and fi.date_taken_ms > 0 and fj.date_taken_ms > 0
+                    and abs(fi.date_taken_ms - fj.date_taken_ms) <= EVENT_BURST_WINDOW_MS)
+                else 0.0
+            )
+            affinity = SNN_COS_WEIGHT * cs + SNN_JACCARD_WEIGHT * jaccard + burst
+            if cs >= merge_edge_thresh or affinity >= merge_edge_thresh - 0.04:
+                adj[i].append((j, affinity))
+
+    # Index ALL still-photo faces by media_id so same-photo conflict catches even low-sim (< snn_min_sim) pairs!
+    still_photo_members: Dict[int, List[int]] = {}
+    for idx_f, f in enumerate(faces):
+        if not f.is_video and f.media_id > 0:
+            still_photo_members.setdefault(f.media_id, []).append(idx_f)
+
+    labels = list(seed_labels)
+    order = sorted(range(n), key=lambda idx: faces[idx].quality_score, reverse=True)
+    for _ in range(iterations):
+        changed = 0
+        for i in order:
+            if pinned_mask[i] or not adj[i]:
+                continue
+            fi = faces[i]
+            blocked_i = blocked_map.get(fi.face_id, set())
+            weights: Dict[int, float] = {}
+            for j, w in adj[i]:
+                lb = labels[j]
+                if lb in blocked_i:
+                    continue
+                weights[lb] = weights.get(lb, 0.0) + w
+            if not weights:
+                continue
+            # Try highest-weighted labels in order, skipping any that violate Smart Same-Photo Constraint
+            same_peers = still_photo_members.get(fi.media_id, []) if (not fi.is_video and fi.media_id > 0) else []
+            for best_lb, _ in sorted(weights.items(), key=lambda kv: kv[1], reverse=True):
+                if best_lb == labels[i]:
+                    break
+                conflict = False
+                for j in same_peers:
+                    if j == i or labels[j] != best_lb:
+                        continue
+                    if cosine_similarity(fi.embedding, faces[j].embedding) < same_photo_allow_sim:
+                        conflict = True
+                        break
+                if not conflict:
+                    labels[i] = best_lb
+                    changed += 1
+                    break
+        if changed == 0:
+            break
+    return labels
 
 
 def assign_new_faces_incremental(
@@ -172,8 +442,8 @@ def assign_new_faces_incremental(
 ) -> None:
     if not new_face_ids:
         return
-    assign_t, _ = _thresholds(strictness)
-    all_rows = conn.execute("SELECT * FROM faces WHERE is_ignored = 0 AND model_version = ?", (model_version,)).fetchall()
+    cfg = get_model_thresholds(model_version, strictness)
+    all_rows = _fetch_faces_with_media(conn, model_version)
     decoded: Dict[int, ClusterFace] = {}
     for r in all_rows:
         cf = _row_to_cf(r, model_version)
@@ -190,10 +460,10 @@ def assign_new_faces_incremental(
             faces_by_person.setdefault(cf.person_id, []).append(cf)
 
     cluster_persons: List[ClusterPerson] = [
-        ClusterPerson(
-            person_id=int(p["person_id"]),
-            is_named=named_map[int(p["person_id"])],
-            anchors=select_diverse_anchors(faces_by_person.get(int(p["person_id"]), [])),
+        _build_cluster_person(
+            int(p["person_id"]),
+            named_map[int(p["person_id"])],
+            faces_by_person.get(int(p["person_id"]), []),
         )
         for p in person_rows
     ]
@@ -203,115 +473,241 @@ def assign_new_faces_incremental(
         cf = decoded.get(fid)
         if cf is None or cf.is_ignored:
             continue
-        matched = find_best_matching_person(cf.embedding, cluster_persons, blocked_map.get(fid, set()), assign_t)
+        matched = find_best_matching_person(
+            embedding=cf.embedding,
+            persons=cluster_persons,
+            blocked_person_ids=blocked_map.get(fid, set()),
+            threshold=cfg["assign"],
+            cand_media_id=cf.media_id,
+            cand_is_video=cf.is_video,
+            cand_date_ms=cf.date_taken_ms,
+            same_photo_allow_sim=cfg["same_photo_allow_sim"],
+            margin_min=cfg["margin_min"],
+            event_burst_bonus=cfg["event_burst_bonus"],
+        )
         if matched is None:
             cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
             target_pid = int(cur.lastrowid)
-            new_list = [ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False)]
+            new_list = [ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms)]
             faces_by_person[target_pid] = new_list
             cp_index[target_pid] = len(cluster_persons)
-            cluster_persons.append(ClusterPerson(target_pid, False, select_diverse_anchors(new_list)))
+            cluster_persons.append(_build_cluster_person(target_pid, False, new_list))
         else:
             target_pid = matched
             lst = faces_by_person.setdefault(target_pid, [])
-            lst.append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False))
+            lst.append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms))
             idx = cp_index[target_pid]
-            cluster_persons[idx] = ClusterPerson(target_pid, cluster_persons[idx].is_named, select_diverse_anchors(lst))
+            cluster_persons[idx] = _build_cluster_person(target_pid, cluster_persons[idx].is_named, lst)
         conn.execute("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", (target_pid, fid))
     conn.commit()
 
 
 def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int) -> None:
-    assign_t, merge_t = _thresholds(strictness)
-    all_rows = conn.execute("SELECT * FROM faces WHERE is_ignored = 0 AND model_version = ?", (model_version,)).fetchall()
+    """
+    SOTA Two-Stage + SNN Graph + Spherical Average-Linkage Clustering:
+      Stage 1  : High-quality photo faces + locked/named seeds -> SNN + Chinese Whispers
+      Stage 1b : Standalone good video faces (quality >= 0.50) not matched to Stage 1
+      Stage 2  : Low-quality photo/video faces attached safely with margin gate & event-burst prior
+      Merge    : Vectorized spherical average-linkage cluster merge (no single-anchor snowballing)
+    """
+    cfg = get_model_thresholds(model_version, strictness)
+    all_rows = _fetch_faces_with_media(conn, model_version)
     person_rows = conn.execute("SELECT * FROM persons").fetchall()
     named_map = {int(p["person_id"]): p["name"] is not None for p in person_rows}
     blocked_map = _load_constraints(conn)
+    cluster_rejections = _load_cluster_rejections(conn)
 
-    seeded: Dict[int, List[ClusterFace]] = {}
-    to_assign: List[ClusterFace] = []
+    locked_faces: List[ClusterFace] = []
+    stage1_photo_auto: List[ClusterFace] = []
+    stage1b_video_auto: List[ClusterFace] = []
+    stage2_lowq_auto: List[ClusterFace] = []
+
     for r in all_rows:
         cf = _row_to_cf(r, model_version)
         if cf is None:
             continue
         is_named = cf.person_id is not None and named_map.get(cf.person_id, False)
         if (cf.is_locked or is_named) and cf.person_id is not None:
-            seeded.setdefault(cf.person_id, []).append(cf)
+            locked_faces.append(cf)
+        elif not cf.is_video and cf.quality_score >= CORE_PHOTO_MIN_QUALITY:
+            stage1_photo_auto.append(cf)
+        elif cf.is_video and cf.quality_score >= CORE_VIDEO_MIN_QUALITY:
+            stage1b_video_auto.append(cf)
         else:
-            to_assign.append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, None, False, False))
+            stage2_lowq_auto.append(cf)
 
-    cluster_persons = [
-        ClusterPerson(pid, named_map.get(pid, False), select_diverse_anchors(lst))
-        for pid, lst in seeded.items()
-    ]
-    cp_index = {cp.person_id: i for i, cp in enumerate(cluster_persons)}
+    seeded: Dict[int, List[ClusterFace]] = {}
+    for cf in locked_faces:
+        seeded.setdefault(cf.person_id, []).append(cf)
 
-    to_assign.sort(key=lambda f: f.quality_score, reverse=True)
+    # Helper to assign/cluster a batch of faces with SNN + Chinese Whispers
+    def _run_graph_stage(pool: List[ClusterFace], base_seeded: Dict[int, List[ClusterFace]]) -> None:
+        if not pool:
+            return
+        graph_faces: List[ClusterFace] = []
+        seed_labels: List[int] = []
+        pinned_mask: List[bool] = []
+        # Include up to 6 diverse locked/seeded representatives per existing cluster as pinned nodes
+        for pid, pfaces in base_seeded.items():
+            reps = sorted(pfaces, key=lambda x: (1 if x.is_locked else 0, x.quality_score), reverse=True)[:6]
+            for rf in reps:
+                graph_faces.append(rf)
+                seed_labels.append(pid)
+                pinned_mask.append(True)
+
+        next_tmp = -1
+        for cf in pool:
+            graph_faces.append(cf)
+            seed_labels.append(next_tmp)
+            pinned_mask.append(False)
+            next_tmp -= 1
+
+        out_labels = _build_snn_graph_and_chinese_whispers(
+            faces=graph_faces,
+            seed_labels=seed_labels,
+            pinned_mask=pinned_mask,
+            blocked_map=blocked_map,
+            cluster_rejections=cluster_rejections,
+            snn_min_sim=cfg["snn_min_sim"],
+            merge_edge_thresh=cfg["assign"],
+            same_photo_allow_sim=cfg["same_photo_allow_sim"],
+            event_burst_bonus=cfg["event_burst_bonus"],
+        )
+
+        tmp_to_real: Dict[int, int] = {}
+        offset = len(graph_faces) - len(pool)
+        for k, cf in enumerate(pool):
+            lb = out_labels[offset + k]
+            if lb >= 0:
+                real_pid = lb
+            else:
+                if lb not in tmp_to_real:
+                    cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
+                    real_pid = int(cur.lastrowid)
+                    tmp_to_real[lb] = real_pid
+                    named_map[real_pid] = False
+                real_pid = tmp_to_real[lb]
+            base_seeded.setdefault(real_pid, []).append(
+                ClusterFace(cf.face_id, cf.embedding, cf.quality_score, real_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms)
+            )
+
+    def _attach_pool_vectorized(
+        pool: List[ClusterFace],
+        base_seeded: Dict[int, List[ClusterFace]],
+        create_new_on_miss: bool,
+    ) -> List[ClusterFace]:
+        """Fast BLAS-shortlisted multi-anchor attachment (handles 10k-100k faces in <1s)."""
+        if not pool:
+            return []
+        cps = [_build_cluster_person(pid, named_map.get(pid, False), lst) for pid, lst in base_seeded.items() if lst]
+        if not cps:
+            return list(pool)
+
+        valid_cps = [cp for cp in cps if cp.centroid is not None and cp.anchors]
+        if not valid_cps:
+            return list(pool)
+
+        centroid_mat = np.stack([cp.centroid for cp in valid_cps], axis=0).astype(np.float32)
+        pool_sorted = sorted(pool, key=lambda f: f.quality_score, reverse=True)
+        pool_mat = np.stack([f.embedding for f in pool_sorted], axis=0).astype(np.float32)
+
+        unmatched: List[ClusterFace] = []
+        top_m = min(20, len(valid_cps))
+        block_size = 512
+        for i0 in range(0, len(pool_sorted), block_size):
+            i1 = min(len(pool_sorted), i0 + block_size)
+            sims = pool_mat[i0:i1] @ centroid_mat.T
+            for r in range(i1 - i0):
+                cf = pool_sorted[i0 + r]
+                row_s = sims[r]
+                # Fast shortlist: only score full multi-anchor consensus on top-20 centroid hits
+                if top_m < len(valid_cps):
+                    top_idx = np.argpartition(row_s, -top_m)[-top_m:]
+                    candidates = [valid_cps[int(idx)] for idx in top_idx if float(row_s[int(idx)]) >= cfg["assign"] - 0.14]
+                else:
+                    candidates = [valid_cps[idx] for idx in range(len(valid_cps)) if float(row_s[idx]) >= cfg["assign"] - 0.14]
+
+                matched = (
+                    find_best_matching_person(
+                        embedding=cf.embedding,
+                        persons=candidates,
+                        blocked_person_ids=blocked_map.get(cf.face_id, set()),
+                        threshold=cfg["assign"],
+                        cand_media_id=cf.media_id,
+                        cand_is_video=cf.is_video,
+                        cand_date_ms=cf.date_taken_ms,
+                        same_photo_allow_sim=cfg["same_photo_allow_sim"],
+                        margin_min=cfg["margin_min"],
+                        event_burst_bonus=cfg["event_burst_bonus"],
+                    )
+                    if candidates
+                    else None
+                )
+                if matched is not None:
+                    base_seeded.setdefault(matched, []).append(
+                        ClusterFace(cf.face_id, cf.embedding, cf.quality_score, matched, False, False, cf.media_id, cf.is_video, cf.date_taken_ms)
+                    )
+                elif create_new_on_miss:
+                    cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
+                    target_pid = int(cur.lastrowid)
+                    named_map[target_pid] = False
+                    base_seeded[target_pid] = [
+                        ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms)
+                    ]
+                else:
+                    unmatched.append(cf)
+        return unmatched
+
+    # Stage 1: Clean photo cores
+    _run_graph_stage(stage1_photo_auto, seeded)
+
+    # Stage 1b: Attach good video faces to Stage-1 cores; cluster remaining standalone video faces cleanly
+    unmatched_video_cores = _attach_pool_vectorized(stage1b_video_auto, seeded, create_new_on_miss=False)
+    if unmatched_video_cores:
+        _run_graph_stage(unmatched_video_cores, seeded)
+
+    # Stage 2: Attach low-quality photo/video faces safely with margin gate
+    _attach_pool_vectorized(stage2_lowq_auto, seeded, create_new_on_miss=True)
+
+    # Persist auto assignments in one batch
     updates: List[Tuple[int, int]] = []
-    for cf in to_assign:
-        matched = find_best_matching_person(cf.embedding, cluster_persons, blocked_map.get(cf.face_id, set()), assign_t)
-        if matched is None:
-            cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
-            target_pid = int(cur.lastrowid)
-            named_map[target_pid] = False
-        else:
-            target_pid = matched
-        updates.append((target_pid, cf.face_id))
-        lst = seeded.setdefault(target_pid, [])
-        lst.append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False))
-        anchors = select_diverse_anchors(lst)
-        if target_pid in cp_index:
-            idx = cp_index[target_pid]
-            cluster_persons[idx] = ClusterPerson(target_pid, named_map.get(target_pid, False), anchors)
-        else:
-            cp_index[target_pid] = len(cluster_persons)
-            cluster_persons.append(ClusterPerson(target_pid, named_map.get(target_pid, False), anchors))
-
+    for pid, lst in seeded.items():
+        for cf in lst:
+            if not cf.is_locked:
+                updates.append((pid, cf.face_id))
     if updates:
         conn.executemany("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", updates)
 
-    # Merge close unnamed clusters using vectorized NumPy BLAS blocks (fast even at 45k photos)
-    active_map = {cp.person_id: cp for cp in cluster_persons if cp.anchors}
-    ids = [pid for pid in active_map.keys() if active_map[pid].anchors]
+    # Final vectorized spherical average-linkage merge pass (no single-anchor snowballing!)
+    active_map: Dict[int, ClusterPerson] = {
+        pid: _build_cluster_person(pid, named_map.get(pid, False), lst)
+        for pid, lst in seeded.items()
+        if lst
+    }
+    ids = [pid for pid, cp in active_map.items() if cp.centroid is not None and cp.anchors]
     if len(ids) > 1:
-        # Build one contiguous array of up to 6 normalized anchors per cluster + cluster index ranges
-        emb_dim = active_map[ids[0]].anchors[0].embedding.shape[0]
-        max_anchors = 6
-        padded = np.zeros((len(ids), max_anchors, emb_dim), dtype=np.float32)
-        is_named_arr = np.zeros(len(ids), dtype=bool)
-        for idx, pid in enumerate(ids):
-            cp = active_map[pid]
-            is_named_arr[idx] = cp.is_named
-            for k, anc in enumerate(cp.anchors[:max_anchors]):
-                padded[idx, k] = anc.embedding
-
-        flat_anchors = padded.reshape(len(ids) * max_anchors, emb_dim)
+        emb_dim = active_map[ids[0]].centroid.shape[0]
+        centroids = np.stack([active_map[pid].centroid for pid in ids], axis=0).astype(np.float32)
+        is_named_arr = np.array([active_map[pid].is_named for pid in ids], dtype=bool)
+        merge_t = cfg["merge"]
         candidate_pairs: List[Tuple[float, int, int]] = []
-        block_size = 256
+        block_size = 512
         for i0 in range(0, len(ids), block_size):
             i1 = min(len(ids), i0 + block_size)
-            a_block = flat_anchors[i0 * max_anchors : i1 * max_anchors]
-            # Multiply against all j >= i0 in BLAS (huge speedup vs pure-Python nested loop)
-            b_block = flat_anchors[i0 * max_anchors :]
-            sim_raw = a_block @ b_block.T
-            n_a = i1 - i0
-            n_b = len(ids) - i0
-            sim_max = sim_raw.reshape(n_a, max_anchors, n_b, max_anchors).max(axis=(1, 3))
-            rows, cols = np.where(sim_max >= merge_t)
+            sims = centroids[i0:i1] @ centroids[i0:].T
+            rows, cols = np.where(sims >= merge_t - 0.03)
             for r, c in zip(rows.tolist(), cols.tolist()):
-                gi = i0 + r
-                gj = i0 + c
-                if gj <= gi:
+                gi, gj = i0 + r, i0 + c
+                if gj <= gi or (is_named_arr[gi] and is_named_arr[gj]):
                     continue
-                if is_named_arr[gi] and is_named_arr[gj]:
-                    continue
-                candidate_pairs.append((float(sim_max[r, c]), gi, gj))
+                candidate_pairs.append((float(sims[r, c]), gi, gj))
 
         candidate_pairs.sort(key=lambda t: t[0], reverse=True)
         for _, gi, gj in candidate_pairs:
-            id_a = ids[gi]
-            id_b = ids[gj]
+            id_a, id_b = ids[gi], ids[gj]
             if id_a not in active_map or id_b not in active_map:
+                continue
+            if (min(id_a, id_b), max(id_a, id_b)) in cluster_rejections:
                 continue
             pa, pb = active_map[id_a], active_map[id_b]
             if pa.is_named and pb.is_named:
@@ -321,12 +717,23 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
                 id_a in blocked_map.get(f.face_id, set()) for f in faces_b
             ):
                 continue
-            target, source = (id_b, id_a) if (pb.is_named and not pa.is_named) else (id_a, id_b)
-            _merge_two_db(conn, source, target)
-            combined = seeded.get(target, []) + seeded.pop(source, [])
-            seeded[target] = combined
-            active_map.pop(source, None)
-            active_map[target] = ClusterPerson(target, named_map.get(target, False), select_diverse_anchors(combined))
+            if _clusters_violate_same_photo(faces_a, faces_b, cfg["same_photo_allow_sim"]):
+                continue
+            # Average-linkage check across top anchors prevents single-outlier bridging
+            pair_sims = [
+                cosine_similarity(a.embedding, b.embedding)
+                for a in pa.anchors[:5]
+                for b in pb.anchors[:5]
+            ]
+            pair_sims.sort(reverse=True)
+            avg_top = sum(pair_sims[:3]) / max(1, min(3, len(pair_sims)))
+            if avg_top >= merge_t:
+                target, source = (id_b, id_a) if (pb.is_named and not pa.is_named) else (id_a, id_b)
+                _merge_two_db(conn, source, target)
+                combined = seeded.get(target, []) + seeded.pop(source, [])
+                seeded[target] = combined
+                active_map.pop(source, None)
+                active_map[target] = _build_cluster_person(target, named_map.get(target, False), combined)
 
     delete_empty_unnamed_persons(conn)
     conn.commit()
@@ -347,6 +754,10 @@ def _merge_two_db(conn: sqlite3.Connection, source_id: int, target_id: int) -> N
         """,
         (target_id, target_id),
     )
+    try:
+        conn.execute("DELETE FROM cluster_rejections WHERE person_a = ? OR person_b = ?", (source_id, source_id))
+    except sqlite3.OperationalError:
+        pass
     conn.execute("DELETE FROM persons WHERE person_id = ?", (source_id,))
 
 
@@ -357,49 +768,60 @@ def merge_persons(
     strictness: str,
     model_version: int,
 ) -> dict:
-    assign_t, _ = _thresholds(strictness)
+    cfg = get_model_thresholds(model_version, strictness)
     to_merge = sorted({int(s) for s in source_ids if int(s) != int(target_id)})
     if not to_merge:
         return {"merged_count": 0, "auto_pulled_count": 0}
     for sid in to_merge:
         _merge_two_db(conn, sid, target_id)
 
-    all_rows = conn.execute("SELECT * FROM faces WHERE is_ignored = 0 AND model_version = ?", (model_version,)).fetchall()
+    all_rows = _fetch_faces_with_media(conn, model_version)
     person_rows = {int(p["person_id"]): p for p in conn.execute("SELECT * FROM persons").fetchall()}
     blocked_map = _load_constraints(conn)
 
-    by_person: Dict[int, List[sqlite3.Row]] = {}
+    by_person: Dict[int, List[ClusterFace]] = {}
     for r in all_rows:
-        if r["person_id"] is not None:
-            by_person.setdefault(int(r["person_id"]), []).append(r)
+        cf = _row_to_cf(r, model_version)
+        if cf is not None and cf.person_id is not None:
+            by_person.setdefault(cf.person_id, []).append(cf)
 
-    target_cfs = [cf for r in by_person.get(target_id, []) if (cf := _row_to_cf(r, model_version)) is not None]
-    target_cp = ClusterPerson(
+    target_cp = _build_cluster_person(
         target_id,
         person_rows.get(target_id, {"name": None})["name"] is not None,
-        select_diverse_anchors(target_cfs),
+        by_person.get(target_id, []),
     )
 
     pulled: List[int] = []
-    for pid, rows in by_person.items():
-        if pid == target_id or len(rows) != 1:
+    for pid, cfs in by_person.items():
+        if pid == target_id or len(cfs) != 1:
             continue
         p = person_rows.get(pid)
         if not p or p["name"] is not None:
             continue
-        only = rows[0]
-        if int(only["assignment_source"]) != 0:
+        only = cfs[0]
+        if only.is_locked:
             continue
-        fid = int(only["face_id"])
-        blocked = blocked_map.get(fid, set())
+        blocked = blocked_map.get(only.face_id, set())
         if target_id in blocked:
             continue
-        emb = decode_vec(only["embedding"])
-        if find_best_matching_person(emb, [target_cp], blocked, assign_t) == target_id:
-            pulled.append(fid)
+        if find_best_matching_person(
+            only.embedding,
+            [target_cp],
+            blocked,
+            cfg["assign"],
+            cand_media_id=only.media_id,
+            cand_is_video=only.is_video,
+            cand_date_ms=only.date_taken_ms,
+            same_photo_allow_sim=cfg["same_photo_allow_sim"],
+            event_burst_bonus=cfg["event_burst_bonus"],
+        ) == target_id:
+            pulled.append(only.face_id)
 
     if pulled:
-        conn.executemany("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", [(target_id, fid) for fid in pulled])
+        conn.executemany(
+            "UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?",
+            [(target_id, fid) for fid in pulled],
+        )
     delete_empty_unnamed_persons(conn)
     conn.commit()
     return {"merged_count": len(to_merge), "auto_pulled_count": len(pulled)}
@@ -413,7 +835,7 @@ def reject_faces_from_person(
     model_version: int,
     suggest_similar: bool = True,
 ) -> dict:
-    assign_t, _ = _thresholds(strictness)
+    cfg = get_model_thresholds(model_version, strictness)
     prev_states = []
     rejected_embs: List[np.ndarray] = []
 
@@ -436,9 +858,8 @@ def reject_faces_from_person(
         )
         conn.execute("UPDATE faces SET person_id = NULL, assignment_source = 0 WHERE face_id = ?", (fid,))
 
-    # Build remaining clusters for reassignment
     person_rows = conn.execute("SELECT * FROM persons").fetchall()
-    all_rows = conn.execute("SELECT * FROM faces WHERE is_ignored = 0 AND model_version = ?", (model_version,)).fetchall()
+    all_rows = _fetch_faces_with_media(conn, model_version)
     by_person: Dict[int, List[ClusterFace]] = {}
     for r in all_rows:
         cf = _row_to_cf(r, model_version)
@@ -446,18 +867,33 @@ def reject_faces_from_person(
             by_person.setdefault(cf.person_id, []).append(cf)
 
     remaining_cp = [
-        ClusterPerson(int(p["person_id"]), p["name"] is not None, select_diverse_anchors(by_person.get(int(p["person_id"]), [])))
+        _build_cluster_person(int(p["person_id"]), p["name"] is not None, by_person.get(int(p["person_id"]), []))
         for p in person_rows
         if by_person.get(int(p["person_id"])) or p["name"] is not None
     ]
     blocked_map = _load_constraints(conn)
 
     for fid in face_ids:
-        row = conn.execute("SELECT * FROM faces WHERE face_id = ?", (fid,)).fetchone()
+        row = conn.execute(
+            "SELECT f.*, m.is_video, m.date_taken_ms FROM faces f JOIN media_items m ON m.media_id = f.media_id WHERE f.face_id = ?",
+            (fid,),
+        ).fetchone()
         if not row or int(row["model_version"]) != model_version:
             continue
-        emb = decode_vec(row["embedding"])
-        match = find_best_matching_person(emb, remaining_cp, blocked_map.get(fid, set()), assign_t)
+        cf = _row_to_cf(row, model_version)
+        if cf is None:
+            continue
+        match = find_best_matching_person(
+            cf.embedding,
+            remaining_cp,
+            blocked_map.get(fid, set()),
+            cfg["assign"],
+            cand_media_id=cf.media_id,
+            cand_is_video=cf.is_video,
+            cand_date_ms=cf.date_taken_ms,
+            same_photo_allow_sim=cfg["same_photo_allow_sim"],
+            margin_min=cfg["margin_min"],
+        )
         if match is None:
             cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
             match = int(cur.lastrowid)
@@ -506,4 +942,157 @@ def undo_rejection(conn: sqlite3.Connection, snapshot: dict) -> None:
             (prev["previous_person_id"], int(prev["previous_source"]), fid),
         )
     delete_empty_unnamed_persons(conn)
+    conn.commit()
+
+
+def get_same_photo_duplicates(conn: sqlite3.Connection, model_version: int) -> List[dict]:
+    """Return all still photos where 2+ faces currently share the same person_id (so user can inspect collages vs errors)."""
+    rows = conn.execute(
+        """
+        SELECT f.face_id, f.media_id, f.person_id, f.embedding, f.assignment_source,
+               f.left_norm, f.top_norm, f.right_norm, f.bottom_norm,
+               p.name AS person_name, m.file_name, m.date_taken_ms
+        FROM faces f
+        INNER JOIN media_items m ON m.media_id = f.media_id
+        LEFT JOIN persons p ON p.person_id = f.person_id
+        WHERE m.is_video = 0
+          AND f.is_ignored = 0
+          AND f.model_version = ?
+          AND f.person_id IS NOT NULL
+          AND (f.media_id, f.person_id) IN (
+              SELECT f2.media_id, f2.person_id
+              FROM faces f2
+              INNER JOIN media_items m2 ON m2.media_id = f2.media_id
+              WHERE m2.is_video = 0 AND f2.is_ignored = 0 AND f2.model_version = ? AND f2.person_id IS NOT NULL
+              GROUP BY f2.media_id, f2.person_id
+              HAVING COUNT(*) >= 2
+          )
+        ORDER BY f.media_id, f.person_id, f.face_id
+        """,
+        (model_version, model_version),
+    ).fetchall()
+
+    groups: Dict[Tuple[int, int], List[sqlite3.Row]] = {}
+    for r in rows:
+        groups.setdefault((int(r["media_id"]), int(r["person_id"])), []).append(r)
+
+    cfg = get_model_thresholds(model_version, "balanced")
+    out: List[dict] = []
+    for (mid, pid), g_rows in groups.items():
+        embs = [decode_vec(r["embedding"]) for r in g_rows]
+        sims = [
+            cosine_similarity(embs[i], embs[j])
+            for i in range(len(embs))
+            for j in range(i + 1, len(embs))
+        ]
+        min_sim = min(sims) if sims else 0.0
+        out.append({
+            "media_id": mid,
+            "person_id": pid,
+            "person_name": g_rows[0]["person_name"] or f"Person #{pid}",
+            "file_name": g_rows[0]["file_name"],
+            "date_taken_ms": int(g_rows[0]["date_taken_ms"] or 0),
+            "min_similarity": round(min_sim, 3),
+            "likely_collage": min_sim >= cfg["same_photo_allow_sim"],
+            "all_confirmed": all(int(r["assignment_source"]) != 0 for r in g_rows),
+            "faces": [
+                {
+                    "face_id": int(r["face_id"]),
+                    "left_norm": float(r["left_norm"]),
+                    "top_norm": float(r["top_norm"]),
+                    "right_norm": float(r["right_norm"]),
+                    "bottom_norm": float(r["bottom_norm"]),
+                }
+                for r in g_rows
+            ],
+        })
+    # Show lowest similarity (most likely wrong merges) first
+    out.sort(key=lambda x: x["min_similarity"])
+    return out
+
+
+def get_smart_pair_suggestions(
+    conn: sqlite3.Connection,
+    strictness: str,
+    model_version: int,
+    limit: int = 15,
+) -> List[dict]:
+    """
+    Phase 3 Active Learning Queue (Google Photos style):
+    Ranks the highest-impact borderline cluster pairs by similarity * log(size_a * size_b).
+    """
+    cfg = get_model_thresholds(model_version, strictness)
+    all_rows = _fetch_faces_with_media(conn, model_version)
+    person_rows = {int(p["person_id"]): p for p in conn.execute("SELECT * FROM persons").fetchall()}
+    cluster_rejections = _load_cluster_rejections(conn)
+
+    by_person: Dict[int, List[ClusterFace]] = {}
+    for r in all_rows:
+        cf = _row_to_cf(r, model_version)
+        if cf is not None and cf.person_id is not None:
+            by_person.setdefault(cf.person_id, []).append(cf)
+
+    # Prefer multi-photo clusters (high impact per tap!)
+    pids = [pid for pid, lst in by_person.items() if len(lst) >= 1]
+    if len(pids) < 2:
+        return []
+    pids.sort(key=lambda pid: len(by_person[pid]), reverse=True)
+    pids = pids[:600]  # cap for instant response even on 45k libraries
+
+    centroids = []
+    sizes = []
+    covers = []
+    for pid in pids:
+        cfs = by_person[pid]
+        c = compute_weighted_centroid(cfs)
+        if c is None:
+            c = cfs[0].embedding
+        centroids.append(c)
+        sizes.append(len(cfs))
+        best_face = max(cfs, key=lambda f: f.quality_score)
+        covers.append(best_face.face_id)
+
+    mat = np.stack(centroids, axis=0).astype(np.float32)
+    low_t = max(0.30, cfg["assign"] - 0.10)
+    high_t = min(0.85, cfg["merge"] + 0.06)
+
+    sims = mat @ mat.T
+    scored: List[Tuple[float, float, int, int]] = []
+    for i in range(len(pids)):
+        for j in range(i + 1, len(pids)):
+            s = float(sims[i, j])
+            if s < low_t or s > high_t:
+                continue
+            a, b = pids[i], pids[j]
+            if (min(a, b), max(a, b)) in cluster_rejections:
+                continue
+            if _clusters_violate_same_photo(by_person[a], by_person[b], cfg["same_photo_allow_sim"]):
+                continue
+            impact = s * (1.0 + math.log(max(1, sizes[i] * sizes[j])))
+            scored.append((impact, s, i, j))
+
+    scored.sort(key=lambda t: t[0], reverse=True)
+    out: List[dict] = []
+    for _, s, i, j in scored[:limit]:
+        pa, pb = pids[i], pids[j]
+        out.append({
+            "person_a": pa,
+            "name_a": person_rows.get(pa, {"name": None})["name"] or f"Person #{pa}",
+            "count_a": sizes[i],
+            "cover_face_a": covers[i],
+            "person_b": pb,
+            "name_b": person_rows.get(pb, {"name": None})["name"] or f"Person #{pb}",
+            "count_b": sizes[j],
+            "cover_face_b": covers[j],
+            "similarity": round(s, 3),
+        })
+    return out
+
+
+def reject_cluster_pair(conn: sqlite3.Connection, person_a: int, person_b: int) -> None:
+    a, b = min(int(person_a), int(person_b)), max(int(person_a), int(person_b))
+    conn.execute(
+        "INSERT OR IGNORE INTO cluster_rejections (person_a, person_b) VALUES (?, ?)",
+        (a, b),
+    )
     conn.commit()

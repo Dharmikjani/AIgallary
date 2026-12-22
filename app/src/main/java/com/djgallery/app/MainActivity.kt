@@ -404,7 +404,15 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                         backStack = backStack + AppOverlayRoute.Person(person.personId)
                                     },
                                     onMergePeople = viewModel::mergePersons,
-                                    onOpenSettings = { showSettings = true }
+                                    onOpenSettings = { showSettings = true },
+                                    samePhotoDuplicates = viewModel.samePhotoDuplicates.collectAsStateWithLifecycle().value,
+                                    smartPairQueue = viewModel.smartPairQueue.collectAsStateWithLifecycle().value,
+                                    onOpenSamePhotoReview = viewModel::refreshSamePhotoDuplicates,
+                                    onConfirmSamePhoto = viewModel::confirmSamePhotoItem,
+                                    onSplitSamePhoto = viewModel::splitSamePhotoItem,
+                                    onOpenSmartPairReview = viewModel::refreshSmartPairQueue,
+                                    onAcceptSmartPair = viewModel::acceptSmartPair,
+                                    onRejectSmartPair = viewModel::rejectSmartPair
                                 )
                             }
                         }

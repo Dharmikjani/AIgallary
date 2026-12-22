@@ -94,6 +94,12 @@ def init_db() -> None:
                     PRIMARY KEY (face_id, blocked_person_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS cluster_rejections (
+                    person_a INTEGER NOT NULL REFERENCES persons(person_id) ON DELETE CASCADE,
+                    person_b INTEGER NOT NULL REFERENCES persons(person_id) ON DELETE CASCADE,
+                    PRIMARY KEY (person_a, person_b)
+                );
+
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL

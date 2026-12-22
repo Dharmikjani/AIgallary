@@ -409,6 +409,94 @@ class FaceEngineVerificationTest {
         assertTrue(deduped.any { it.faceId == 3L && it.videoTimestampMs == 5000L })
     }
 
+    @Test
+    fun `sota clustering enforces smart same-photo constraint margin gate and snn chinese whispers`() {
+        val embA = unitBasis(512, 0)
+        val embSameLow = unitMix(512, 0, 1, 0.55f)     // sibling/ambiguous in same photo (< 0.72)
+        val embSameCollage = unitMix(512, 0, 1, 0.85f) // collage/mirror in same photo (>= 0.72)
+
+        val personA = MultiAnchorClusteringCore.buildClusterPerson(
+            personId = 1L,
+            isNamed = false,
+            faces = listOf(
+                MultiAnchorClusteringCore.ClusterFace(
+                    faceId = 1L, embedding = embA, qualityScore = 0.9f, personId = 1L,
+                    isLockedAssignment = false, isIgnored = false, mediaStoreId = 100L, isVideo = false
+                )
+            )
+        )
+        // Sibling/friend in same still photo (sim 0.55 < 0.72) must be BLOCKED
+        assertNull(
+            MultiAnchorClusteringCore.findBestMatchingPerson(
+                embedding = embSameLow,
+                persons = listOf(personA),
+                blockedPersonIds = emptySet(),
+                threshold = 0.45f,
+                candMediaStoreId = 100L,
+                candIsVideo = false,
+                samePhotoAllowSim = 0.72f
+            )
+        )
+        // Collage/mirror of same person in same photo (sim 0.85 >= 0.72) must be ALLOWED
+        assertEquals(
+            1L,
+            MultiAnchorClusteringCore.findBestMatchingPerson(
+                embedding = embSameCollage,
+                persons = listOf(personA),
+                blockedPersonIds = emptySet(),
+                threshold = 0.45f,
+                candMediaStoreId = 100L,
+                candIsVideo = false,
+                samePhotoAllowSim = 0.72f
+            )
+        )
+
+        // Margin gate: true borderline tie (sim ~0.50 vs ~0.48, gap 0.02 < 0.04) stays unassigned
+        val personB = MultiAnchorClusteringCore.buildClusterPerson(
+            personId = 2L,
+            isNamed = false,
+            faces = listOf(
+                MultiAnchorClusteringCore.ClusterFace(
+                    faceId = 2L, embedding = unitBasis(512, 1), qualityScore = 0.9f, personId = 2L,
+                    isLockedAssignment = false, isIgnored = false, mediaStoreId = 200L, isVideo = false
+                )
+            )
+        )
+        val tieProbe = FloatArray(512).apply {
+            this[0] = 0.50f
+            this[1] = 0.48f
+            this[2] = sqrt(1f - 0.50f * 0.50f - 0.48f * 0.48f)
+        }
+        assertNull(
+            MultiAnchorClusteringCore.findBestMatchingPerson(
+                embedding = tieProbe,
+                persons = listOf(personA, personB),
+                blockedPersonIds = emptySet(),
+                threshold = 0.45f,
+                marginMin = 0.04f
+            )
+        )
+
+        // SNN + Chinese Whispers groups two faces of same identity and separates unrelated face
+        val cwFaces = listOf(
+            MultiAnchorClusteringCore.ClusterFace(10L, unitBasis(512, 5), 0.9f, null, false, false, 1L),
+            MultiAnchorClusteringCore.ClusterFace(11L, unitMix(512, 5, 6, 0.92f), 0.85f, null, false, false, 2L),
+            MultiAnchorClusteringCore.ClusterFace(12L, unitBasis(512, 7), 0.88f, null, false, false, 3L)
+        )
+        val outLabels = MultiAnchorClusteringCore.runSnnChineseWhispers(
+            faces = cwFaces,
+            seedLabels = longArrayOf(-1L, -2L, -3L),
+            pinnedMask = booleanArrayOf(false, false, false),
+            blockedByFace = emptyMap(),
+            snnMinSim = 0.38f,
+            mergeEdgeThresh = 0.45f,
+            samePhotoAllowSim = 0.72f,
+            eventBurstBonus = 0.03f
+        )
+        assertEquals(outLabels[0], outLabels[1])
+        assertTrue(outLabels[2] != outLabels[0])
+    }
+
     private fun unitBasis(dim: Int, index: Int): FloatArray = FloatArray(dim).apply { this[index] = 1f }
 
     private fun unitMix(dim: Int, i1: Int, i2: Int, w1: Float): FloatArray {

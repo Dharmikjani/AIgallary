@@ -373,6 +373,38 @@ class FaceEngine:
 
         h, w = img_bgr.shape[:2]
         dets = self._detector.detect(img_bgr, score_thresh=0.45, nms_thresh=0.40)
+
+        # Smart Zoom Pass (2-Step Detection): only for confirmed group photos (>= 3 faces)
+        # Run 2x2 overlapping tiles (55% size) to catch tiny back-row faces without slowing normal photos.
+        if video_timestamp_ms is None and len(dets) >= 3 and max(w, h) >= 800:
+            tw = max(1, int(round(w * 0.55)))
+            th = max(1, int(round(h * 0.55)))
+            offsets = [
+                (0, 0),
+                (max(0, w - tw), 0),
+                (0, max(0, h - th)),
+                (max(0, w - tw), max(0, h - th)),
+            ]
+            combined = list(dets)
+            for ox, oy in offsets:
+                tile = img_bgr[oy : oy + th, ox : ox + tw]
+                if tile.size == 0:
+                    continue
+                tile_dets = self._detector.detect(tile, score_thresh=0.45, nms_thresh=0.40)
+                for td in tile_dets:
+                    shifted_kps = td.keypoints + np.array([ox, oy], dtype=np.float32)
+                    combined.append(
+                        DetectedFace(
+                            left=max(0.0, min(float(w), td.left + ox)),
+                            top=max(0.0, min(float(h), td.top + oy)),
+                            right=max(0.0, min(float(w), td.right + ox)),
+                            bottom=max(0.0, min(float(h), td.bottom + oy)),
+                            score=td.score,
+                            keypoints=shifted_kps,
+                        )
+                    )
+            dets = ScrfdDetector._nms(combined, 0.40)
+
         results: List[ExtractedFace] = []
         for d in dets:
             bw = d.right - d.left

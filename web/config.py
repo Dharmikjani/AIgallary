@@ -42,6 +42,48 @@ STRICTNESS_LEVELS = {
     "broad": {"label": "Broad", "assign": 0.38, "merge": 0.46},
 }
 
+# Per-recognizer calibrated thresholds (w600k_mbf v3 vs AdaFace IR-101 v2 have different cosine spreads)
+MODEL_THRESHOLDS = {
+    3: {  # Fast (w600k_mbf, RGB) — calibrated from live gallery benchmark (18k faces)
+        "strict": {"assign": 0.54, "merge": 0.60},
+        "balanced": {"assign": 0.45, "merge": 0.52},
+        "broad": {"assign": 0.38, "merge": 0.45},
+        "snn_min_sim": 0.38,
+        "same_photo_allow_sim": 0.72,
+        "margin_min": 0.03,
+        "event_burst_bonus": 0.03,
+    },
+    2: {  # Extreme (AdaFace IR-101, BGR)
+        "strict": {"assign": 0.52, "merge": 0.58},
+        "balanced": {"assign": 0.43, "merge": 0.50},
+        "broad": {"assign": 0.36, "merge": 0.43},
+        "snn_min_sim": 0.35,
+        "same_photo_allow_sim": 0.68,
+        "margin_min": 0.03,
+        "event_burst_bonus": 0.03,
+    },
+}
+
+CORE_PHOTO_MIN_QUALITY = 0.42
+CORE_VIDEO_MIN_QUALITY = 0.50
+EVENT_BURST_WINDOW_MS = 120_000  # 2 minutes
+SNN_TOP_K = 20
+SNN_COS_WEIGHT = 0.72
+SNN_JACCARD_WEIGHT = 0.28
+
+
+def get_model_thresholds(model_version: int, strictness: str) -> dict:
+    m = MODEL_THRESHOLDS.get(model_version, MODEL_THRESHOLDS[3])
+    lv = m.get(strictness, m["balanced"])
+    return {
+        "assign": float(lv["assign"]),
+        "merge": float(lv["merge"]),
+        "snn_min_sim": float(m["snn_min_sim"]),
+        "same_photo_allow_sim": float(m["same_photo_allow_sim"]),
+        "margin_min": float(m["margin_min"]),
+        "event_burst_bonus": float(m["event_burst_bonus"]),
+    }
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
 ALL_EXTS = IMAGE_EXTS | VIDEO_EXTS

@@ -17,7 +17,9 @@ import com.djgallery.app.ai.ImageDecoder
 import com.djgallery.app.ai.MultiAnchorClusteringCore
 import com.djgallery.app.ai.PerceptualHash
 import com.djgallery.app.ai.RejectionUndoSnapshot
+import com.djgallery.app.ai.SamePhotoDuplicateItem
 import com.djgallery.app.ai.ScanMetrics
+import com.djgallery.app.ai.SmartPairSuggestion
 import com.djgallery.app.data.local.AlbumSummaryRow
 import com.djgallery.app.data.local.FaceEntity
 import com.djgallery.app.data.local.FaceWithPersonRow
@@ -173,6 +175,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _similarWrongFacesPrompt = MutableStateFlow<Pair<Long, List<MultiAnchorClusteringCore.SimilarFaceCandidate>>?>(null)
     val similarWrongFacesPrompt: StateFlow<Pair<Long, List<MultiAnchorClusteringCore.SimilarFaceCandidate>>?> =
         _similarWrongFacesPrompt.asStateFlow()
+
+    private val _samePhotoDuplicates = MutableStateFlow<List<SamePhotoDuplicateItem>>(emptyList())
+    val samePhotoDuplicates: StateFlow<List<SamePhotoDuplicateItem>> = _samePhotoDuplicates.asStateFlow()
+
+    private val _smartPairQueue = MutableStateFlow<List<SmartPairSuggestion>>(emptyList())
+    val smartPairQueue: StateFlow<List<SmartPairSuggestion>> = _smartPairQueue.asStateFlow()
 
     // Duplicate & blur cleanup state
     private val _duplicateGroups = MutableStateFlow<List<DuplicateGroup>>(emptyList())
@@ -654,6 +662,63 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun ignoreFace(faceId: Long) {
         viewModelScope.launch {
             clustering.ignoreFace(faceId)
+        }
+    }
+
+    fun refreshSamePhotoDuplicates() {
+        viewModelScope.launch {
+            _samePhotoDuplicates.value = clustering.getSamePhotoDuplicates(settings.value.recognizerProfile.modelVersion)
+        }
+    }
+
+    fun confirmSamePhotoItem(item: SamePhotoDuplicateItem) {
+        viewModelScope.launch {
+            clustering.confirmFaces(item.faceIds)
+            _statusBanner.value = "Confirmed as same person (collage/mirror)"
+            refreshSamePhotoDuplicates()
+        }
+    }
+
+    fun splitSamePhotoItem(item: SamePhotoDuplicateItem) {
+        viewModelScope.launch {
+            val second = item.faceIds.getOrNull(1) ?: return@launch
+            clustering.splitFacesToNewPerson(listOf(second), item.personId, null)
+            _statusBanner.value = "Split into separate person & blocked"
+            refreshSamePhotoDuplicates()
+        }
+    }
+
+    fun refreshSmartPairQueue() {
+        viewModelScope.launch {
+            val s = settings.value
+            _smartPairQueue.value = clustering.getSmartPairSuggestions(
+                strictness = s.strictness,
+                modelVersion = s.recognizerProfile.modelVersion
+            )
+        }
+    }
+
+    fun rejectSmartPair(personA: Long, personB: Long) {
+        viewModelScope.launch {
+            clustering.rejectClusterPair(personA, personB)
+            _smartPairQueue.value = _smartPairQueue.value.filterNot {
+                (it.personA == personA && it.personB == personB) ||
+                    (it.personA == personB && it.personB == personA)
+            }
+            _statusBanner.value = "Marked as different people"
+        }
+    }
+
+    fun acceptSmartPair(personA: Long, personB: Long) {
+        viewModelScope.launch {
+            val s = settings.value
+            val res = clustering.mergePersons(listOf(personB), personA, s.strictness, s.recognizerProfile.modelVersion)
+            _smartPairQueue.value = _smartPairQueue.value.filterNot {
+                it.personA == personB || it.personB == personB ||
+                    (it.personA == personA && it.personB == personB)
+            }
+            val suffix = if (res.autoPulledCount > 0) " (+${res.autoPulledCount} pulled)" else ""
+            _statusBanner.value = "Merged!$suffix"
         }
     }
 
