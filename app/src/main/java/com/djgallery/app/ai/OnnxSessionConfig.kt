@@ -18,20 +18,7 @@ object OnnxSessionConfig {
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
     }
 
-    private fun acceleratedOptions(): OrtSession.SessionOptions = cpuOptions().apply {
-        if (isAndroidRuntime()) {
-            try {
-                addNnapi()
-            } catch (_: Throwable) {
-                // NNAPI unavailable or unsupported on this device
-            }
-            try {
-                addXnnpack(mapOf("intra_op_num_threads" to numThreads().toString()))
-            } catch (_: Throwable) {
-                // XNNPACK unavailable on this build/ABI
-            }
-        }
-    }
+    private fun acceleratedOptions(): OrtSession.SessionOptions = cpuOptions()
 
     fun createSession(env: OrtEnvironment, modelPath: String): OrtSession {
         return try {
