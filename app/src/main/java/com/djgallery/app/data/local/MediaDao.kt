@@ -160,12 +160,14 @@ interface MediaDao {
           AND faceScanModelVersion = :modelVersion
           AND isVideo = 0
           AND dHash = :dHash
+          AND sizeBytes = :sizeBytes
           AND mediaStoreId != :excludeMediaStoreId
         LIMIT 1
         """
     )
     suspend fun findExactDuplicateScanned(
         dHash: Long,
+        sizeBytes: Long,
         modelVersion: Int,
         excludeMediaStoreId: Long
     ): MediaEntity?

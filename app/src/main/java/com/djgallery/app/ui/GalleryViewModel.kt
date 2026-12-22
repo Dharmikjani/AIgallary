@@ -19,11 +19,15 @@ import com.djgallery.app.ai.PerceptualHash
 import com.djgallery.app.ai.RejectionUndoSnapshot
 import com.djgallery.app.ai.ScanMetrics
 import com.djgallery.app.data.local.AlbumSummaryRow
+import com.djgallery.app.data.local.FaceEntity
 import com.djgallery.app.data.local.FaceWithPersonRow
 import com.djgallery.app.data.local.IndexProgressRow
 import com.djgallery.app.data.local.MediaEntity
+import com.djgallery.app.data.local.NegativeConstraintEntity
 import com.djgallery.app.data.local.PersonEntity
 import com.djgallery.app.data.local.PersonSummaryRow
+import org.json.JSONArray
+import org.json.JSONObject
 import com.djgallery.app.data.media.MediaRepository
 import com.djgallery.app.data.prefs.AlbumSortMode
 import com.djgallery.app.data.prefs.GallerySettings
@@ -251,6 +255,182 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             app.database.mediaDao().resetAllFaceScans()
             scanCoordinator.startScan(forceImmediate = true)
             _statusBanner.value = "Full offline face rescan started"
+        }
+    }
+
+    fun exportCurationToUri(targetUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val allMedia = app.database.mediaDao().getAllSnapshot().associateBy { it.mediaStoreId }
+                val allPersons = personDao.getAllPersons()
+                val personById = allPersons.associateBy { it.personId }
+                val allConstraints = faceDao.getAllNegativeConstraints()
+                    .groupBy({ it.faceId }, { it.blockedPersonId })
+
+                val personsJson = JSONArray()
+                for (p in allPersons) {
+                    if (p.name.isNullOrBlank()) continue
+                    personsJson.put(
+                        JSONObject().apply {
+                            put("name", p.name)
+                            put("is_hidden", p.isHidden)
+                            put("is_pinned", p.isPinned)
+                        }
+                    )
+                }
+
+                val labelsJson = JSONArray()
+                val faces = faceDao.getAllActiveFaces()
+                for (f in faces) {
+                    val m = allMedia[f.mediaStoreId] ?: continue
+                    val pName = f.personId?.let { personById[it]?.name }?.takeIf { it.isNotBlank() }
+                    val blockedNames = allConstraints[f.faceId].orEmpty()
+                        .mapNotNull { personById[it]?.name?.takeIf { n -> n.isNotBlank() } }
+                    if (pName == null && blockedNames.isEmpty() && f.assignmentSource == FaceEntity.SOURCE_AUTO) {
+                        continue
+                    }
+                    labelsJson.put(
+                        JSONObject().apply {
+                            put("file_name", m.displayName)
+                            put("size_bytes", m.sizeBytes)
+                            if (m.dHash != null) put("dhash", m.dHash)
+                            put("date_taken_ms", m.dateTakenMs)
+                            put(
+                                "box",
+                                JSONArray().apply {
+                                    put(f.leftNorm.toDouble())
+                                    put(f.topNorm.toDouble())
+                                    put(f.rightNorm.toDouble())
+                                    put(f.bottomNorm.toDouble())
+                                }
+                            )
+                            if (f.videoTimestampMs != null) put("video_timestamp_ms", f.videoTimestampMs)
+                            if (pName != null) put("person_name", pName)
+                            put("assignment_source", f.assignmentSource)
+                            put("is_ignored", f.isIgnored)
+                            put("blocked_person_names", JSONArray(blockedNames))
+                        }
+                    )
+                }
+
+                val root = JSONObject().apply {
+                    put("schema_version", 1)
+                    put("exported_at_ms", System.currentTimeMillis())
+                    put("persons", personsJson)
+                    put("labels", labelsJson)
+                }
+                app.contentResolver.openOutputStream(targetUri)?.use { out ->
+                    out.write(root.toString(2).toByteArray(Charsets.UTF_8))
+                } ?: error("Cannot open output stream")
+                _statusBanner.value = "Exported ${personsJson.length()} people & ${labelsJson.length()} labels"
+            } catch (t: Throwable) {
+                _statusBanner.value = "Export failed: ${t.message ?: t.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun importCurationFromUri(sourceUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val raw = app.contentResolver.openInputStream(sourceUri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                    ?: error("Cannot read backup file")
+                val root = JSONObject(raw)
+                val allMedia = app.database.mediaDao().getAllSnapshot()
+                val byDhashSize = allMedia.filter { it.dHash != null && it.dHash != 0L && it.sizeBytes > 0L }
+                    .associateBy { it.dHash!! to it.sizeBytes }
+                val byNameSize = allMedia.filter { it.sizeBytes > 0L }
+                    .associateBy { it.displayName to it.sizeBytes }
+
+                val personCache = personDao.getAllPersons()
+                    .filter { !it.name.isNullOrBlank() }
+                    .associateBy({ it.name!! }, { it.personId })
+                    .toMutableMap()
+
+                suspend fun ensurePerson(name: String, hidden: Boolean = false, pinned: Boolean = false): Long {
+                    val existingId = personCache[name]
+                    if (existingId != null) {
+                        if (hidden) personDao.setHidden(existingId, true)
+                        if (pinned) personDao.setPinned(existingId, true)
+                        return existingId
+                    }
+                    val newId = personDao.insertPerson(
+                        PersonEntity(name = name, isHidden = hidden, isPinned = pinned)
+                    )
+                    personCache[name] = newId
+                    return newId
+                }
+
+                var restoredPersons = 0
+                val personsArr = root.optJSONArray("persons") ?: JSONArray()
+                for (i in 0 until personsArr.length()) {
+                    val p = personsArr.optJSONObject(i) ?: continue
+                    val nm = p.optString("name", "").trim()
+                    if (nm.isNotEmpty()) {
+                        ensurePerson(nm, p.optBoolean("is_hidden", false), p.optBoolean("is_pinned", false))
+                        restoredPersons++
+                    }
+                }
+
+                var restoredLabels = 0
+                val labelsArr = root.optJSONArray("labels") ?: JSONArray()
+                for (i in 0 until labelsArr.length()) {
+                    val lb = labelsArr.optJSONObject(i) ?: continue
+                    val size = lb.optLong("size_bytes", 0L)
+                    val dhash = if (lb.has("dhash") && !lb.isNull("dhash")) lb.optLong("dhash", 0L) else 0L
+                    val fname = lb.optString("file_name", "")
+                    val media = (if (dhash != 0L && size > 0L) byDhashSize[dhash to size] else null)
+                        ?: (if (fname.isNotEmpty() && size > 0L) byNameSize[fname to size] else null)
+                        ?: continue
+
+                    val box = lb.optJSONArray("box") ?: continue
+                    if (box.length() != 4) continue
+                    val bl = box.optDouble(0).toFloat()
+                    val bt = box.optDouble(1).toFloat()
+                    val br = box.optDouble(2).toFloat()
+                    val bb = box.optDouble(3).toFloat()
+                    val tsMs = if (lb.has("video_timestamp_ms") && !lb.isNull("video_timestamp_ms")) {
+                        lb.optLong("video_timestamp_ms")
+                    } else null
+
+                    val faceCands = faceDao.getFacesForMedia(media.mediaStoreId)
+                    val matched = faceCands.filter { fc ->
+                        val tsOk = tsMs == null || fc.videoTimestampMs == null ||
+                            kotlin.math.abs(tsMs - fc.videoTimestampMs) <= 1500L
+                        tsOk && FaceEngine.boxIou(
+                            bl, bt, br, bb,
+                            fc.leftNorm, fc.topNorm, fc.rightNorm, fc.bottomNorm
+                        ) >= FaceEngine.TRANSFER_IOU_THRESHOLD
+                    }
+                    if (matched.isEmpty()) continue
+
+                    val pName = lb.optString("person_name", "").trim()
+                    val pid = if (pName.isNotEmpty()) ensurePerson(pName) else null
+                    val ignored = lb.optBoolean("is_ignored", false)
+                    val src = lb.optInt("assignment_source", FaceEntity.SOURCE_AUTO).coerceAtLeast(FaceEntity.SOURCE_USER_CONFIRMED)
+                    val blockedArr = lb.optJSONArray("blocked_person_names") ?: JSONArray()
+
+                    for (fc in matched) {
+                        if (ignored) {
+                            faceDao.setFaceIgnored(fc.faceId, true)
+                        } else if (pid != null) {
+                            faceDao.updateFaceAssignment(fc.faceId, pid, src)
+                        }
+                        for (b in 0 until blockedArr.length()) {
+                            val bName = blockedArr.optString(b, "").trim()
+                            if (bName.isNotEmpty()) {
+                                val bpid = ensurePerson(bName)
+                                faceDao.insertNegativeConstraint(
+                                    NegativeConstraintEntity(faceId = fc.faceId, blockedPersonId = bpid)
+                                )
+                            }
+                        }
+                        restoredLabels++
+                    }
+                }
+                _statusBanner.value = "Restored $restoredPersons people & $restoredLabels labels"
+            } catch (t: Throwable) {
+                _statusBanner.value = "Import failed: ${t.message ?: t.javaClass.simpleName}"
+            }
         }
     }
 

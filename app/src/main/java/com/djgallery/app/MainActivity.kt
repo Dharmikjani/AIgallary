@@ -117,6 +117,21 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
     val pendingUndo by viewModel.pendingRejectionUndo.collectAsStateWithLifecycle()
     val similarPrompt by viewModel.similarWrongFacesPrompt.collectAsStateWithLifecycle()
 
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportCurationToUri(uri)
+        }
+    }
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCurationFromUri(uri)
+        }
+    }
+
     LaunchedEffect(statusBanner) {
         val msg = statusBanner
         if (msg != null) {
@@ -595,6 +610,12 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
             onSyncMediaStore = viewModel::syncNow,
             onReclusterAll = viewModel::reclusterAll,
             onRescanAll = viewModel::resetAndRescanAll,
+            onExportBackup = {
+                exportBackupLauncher.launch("dj_gallery_backup.json")
+            },
+            onImportBackup = {
+                importBackupLauncher.launch(arrayOf("application/json"))
+            },
             onDismiss = { showSettings = false }
         )
     }

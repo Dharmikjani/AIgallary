@@ -103,7 +103,9 @@ class MediaRepository(
         }
 
     suspend fun confirmFavoriteLocally(ids: List<Long>, favorite: Boolean) = withContext(Dispatchers.IO) {
-        mediaDao.setFavorite(ids, favorite)
+        ids.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+            mediaDao.setFavorite(chunk, favorite)
+        }
     }
 
     fun buildTrashIntent(items: List<MediaEntity>, trash: Boolean): PendingIntent? {
@@ -207,14 +209,20 @@ class MediaRepository(
     }
 
     suspend fun markLocalTrashed(ids: List<Long>, trashed: Boolean) = withContext(Dispatchers.IO) {
-        mediaDao.setTrashed(ids, trashed, if (trashed) System.currentTimeMillis() else null)
+        val now = if (trashed) System.currentTimeMillis() else null
+        ids.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+            mediaDao.setTrashed(chunk, trashed, now)
+        }
     }
 
     suspend fun removeDeletedLocally(ids: List<Long>) = withContext(Dispatchers.IO) {
-        mediaDao.deleteByIds(ids)
+        ids.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+            mediaDao.deleteByIds(chunk)
+        }
     }
 
     companion object {
+        private const val SQL_CHUNK_SIZE = 450
         private val CLUTTER_TOKENS = listOf(
             "screenshot",
             "whatsapp",

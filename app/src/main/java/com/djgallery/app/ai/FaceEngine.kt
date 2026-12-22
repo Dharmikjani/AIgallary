@@ -12,6 +12,7 @@ import com.djgallery.app.data.local.FaceDao
 import com.djgallery.app.data.local.FaceEntity
 import com.djgallery.app.data.local.MediaDao
 import com.djgallery.app.data.local.MediaEntity
+import com.djgallery.app.data.local.NegativeConstraintEntity
 import com.djgallery.app.data.local.PersonDao
 import com.djgallery.app.data.local.PersonEntity
 import com.djgallery.app.data.media.MediaRepository
@@ -300,12 +301,9 @@ class FaceEngine(
         }
 
         val deduped = deduplicateVideoFaces(rawFaces, VIDEO_DEDUP_SIM)
-        faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
-        val insertedIds = if (deduped.isNotEmpty()) {
-            faceDao.insertFaces(deduped)
-        } else {
-            emptyList()
-        }
+        val transferCands = loadTransferCandidates(media.mediaStoreId, modelVersion)
+        faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
+        val insertedIds = insertWithLabelTransfer(deduped, transferCands)
         Log.i(
             TAG,
             "video=${media.mediaStoreId} raw=${rawFaces.size} deduped=${insertedIds.size} v=$modelVersion elapsed=${SystemClock.elapsedRealtime() - tStart}ms"
@@ -317,6 +315,90 @@ class FaceEngine(
             media.dateModifiedSec
         )
         return insertedIds
+    }
+
+    private data class TransferLabel(
+        val leftNorm: Float,
+        val topNorm: Float,
+        val rightNorm: Float,
+        val bottomNorm: Float,
+        val personId: Long?,
+        val assignmentSource: Int,
+        val videoTimestampMs: Long?,
+        val blockedPersonIds: List<Long>
+    )
+
+    private suspend fun loadTransferCandidates(mediaStoreId: Long, activeModelVersion: Int): List<TransferLabel> {
+        val existing = faceDao.getFacesForMedia(mediaStoreId)
+            .filter { it.modelVersion != activeModelVersion && !it.isIgnored }
+        if (existing.isEmpty()) return emptyList()
+        val namedIds = personDao.getAllPersons().filter { it.name != null }.map { it.personId }.toHashSet()
+        val candidates = ArrayList<TransferLabel>()
+        for (f in existing) {
+            val isNamed = f.personId != null && f.personId in namedIds
+            if (f.assignmentSource == FaceEntity.SOURCE_AUTO && !isNamed) continue
+            val blocked = faceDao.getNegativeConstraintsForFace(f.faceId).map { it.blockedPersonId }
+            candidates.add(
+                TransferLabel(
+                    leftNorm = f.leftNorm,
+                    topNorm = f.topNorm,
+                    rightNorm = f.rightNorm,
+                    bottomNorm = f.bottomNorm,
+                    personId = f.personId,
+                    assignmentSource = f.assignmentSource,
+                    videoTimestampMs = f.videoTimestampMs,
+                    blockedPersonIds = blocked
+                )
+            )
+        }
+        return candidates
+    }
+
+    private suspend fun insertWithLabelTransfer(
+        faces: List<FaceEntity>,
+        transferCandidates: List<TransferLabel>
+    ): List<Long> {
+        if (faces.isEmpty()) return emptyList()
+        val autoIdsToCluster = ArrayList<Long>(faces.size)
+        for (f in faces) {
+            var matched: TransferLabel? = null
+            var bestIou = TRANSFER_IOU_THRESHOLD
+            for (cand in transferCandidates) {
+                if (f.videoTimestampMs != null && cand.videoTimestampMs != null) {
+                    if (abs(f.videoTimestampMs - cand.videoTimestampMs) > 1500L) continue
+                }
+                val iou = boxIou(
+                    f.leftNorm, f.topNorm, f.rightNorm, f.bottomNorm,
+                    cand.leftNorm, cand.topNorm, cand.rightNorm, cand.bottomNorm
+                )
+                if (iou >= bestIou) {
+                    bestIou = iou
+                    matched = cand
+                }
+            }
+            val transferredSrc = if (matched != null && matched.assignmentSource != FaceEntity.SOURCE_AUTO) {
+                matched.assignmentSource
+            } else {
+                FaceEntity.SOURCE_AUTO
+            }
+            val toInsert = if (matched != null) {
+                f.copy(personId = matched.personId, assignmentSource = transferredSrc)
+            } else {
+                f
+            }
+            val fid = faceDao.insertFace(toInsert)
+            if (matched != null) {
+                for (bpid in matched.blockedPersonIds) {
+                    faceDao.insertNegativeConstraint(
+                        NegativeConstraintEntity(faceId = fid, blockedPersonId = bpid)
+                    )
+                }
+            }
+            if (transferredSrc == FaceEntity.SOURCE_AUTO) {
+                autoIdsToCluster.add(fid)
+            }
+        }
+        return autoIdsToCluster
     }
 
     /**
@@ -368,11 +450,11 @@ class FaceEngine(
         }
         val decodeMs = SystemClock.elapsedRealtime() - tDecode
 
-        // Exact duplicate skip: reuse existing faces/embeddings from an identical scanned photo
+        // Exact duplicate skip: require non-zero dHash + sizeBytes + aspect ratio match
         val dHash = PerceptualHash.computeDHash(rgbImage)
         mediaDao.updateDHash(media.mediaStoreId, dHash)
-        if (dHash != 0L) {
-            val dup = mediaDao.findExactDuplicateScanned(dHash, modelVersion, media.mediaStoreId)
+        if (dHash != 0L && media.sizeBytes > 0L) {
+            val dup = mediaDao.findExactDuplicateScanned(dHash, media.sizeBytes, modelVersion, media.mediaStoreId)
             if (dup != null) {
                 val currAspect = rgbImage.width.toFloat() / max(1, rgbImage.height).toFloat()
                 val dupAspect = if (dup.width > 0 && dup.height > 0) {
@@ -381,7 +463,7 @@ class FaceEngine(
                     currAspect
                 }
                 if (abs(currAspect - dupAspect) < 0.02f) {
-                    faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
+                    faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
                     val cloned = faceDao.getFacesForMedia(dup.mediaStoreId)
                         .filter { it.modelVersion == modelVersion && !it.isIgnored }
                         .map { sf ->
@@ -411,8 +493,9 @@ class FaceEngine(
         val det = detector!!
         val emb = embedder!!
 
-        // Preserve manual user boxes if re-scanning
-        faceDao.deleteAutoFacesForMedia(media.mediaStoreId)
+        // Preserve other model versions and user-confirmed/manual faces
+        val transferCands = loadTransferCandidates(media.mediaStoreId, modelVersion)
+        faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
 
         val tWork = SystemClock.elapsedRealtime()
         val extracted = extractFacesFromFrame(
@@ -424,11 +507,7 @@ class FaceEngine(
             videoTimestampMs = null
         )
         val newFaces = extracted.map { it.first }
-        val insertedIds = if (newFaces.isNotEmpty()) {
-            faceDao.insertFaces(newFaces)
-        } else {
-            emptyList()
-        }
+        val insertedIds = insertWithLabelTransfer(newFaces, transferCands)
         val workMs = SystemClock.elapsedRealtime() - tWork
         Log.i(
             TAG,
@@ -521,6 +600,22 @@ class FaceEngine(
         const val MAX_VIDEO_KEYFRAMES = 6
         const val VIDEO_DEDUP_SIM = 0.62f
         const val VIDEO_STATIC_DIFF_THRESHOLD = 6.0f
+        const val TRANSFER_IOU_THRESHOLD = 0.65f
+
+        fun boxIou(
+            aLeft: Float, aTop: Float, aRight: Float, aBottom: Float,
+            bLeft: Float, bTop: Float, bRight: Float, bBottom: Float
+        ): Float {
+            val ix1 = max(aLeft, bLeft)
+            val iy1 = max(aTop, bTop)
+            val ix2 = min(aRight, bRight)
+            val iy2 = min(aBottom, bBottom)
+            val inter = max(0f, ix2 - ix1) * max(0f, iy2 - iy1)
+            if (inter <= 0f) return 0f
+            val areaA = max(0f, aRight - aLeft) * max(0f, aBottom - aTop)
+            val areaB = max(0f, bRight - bLeft) * max(0f, bBottom - bTop)
+            return inter / max(1e-6f, areaA + areaB - inter)
+        }
 
         /**
          * Returns up to [maxFrames] keyframe timestamps evenly distributed across [8%, 92%]

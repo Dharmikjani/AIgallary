@@ -379,6 +379,11 @@ class FaceEngineVerificationTest {
         assertEquals(0f, FaceEngine.computeFrameDiff(FloatArray(16) { 10f }, FloatArray(16) { 10f }), 1e-4f)
         assertTrue(FaceEngine.computeFrameDiff(FloatArray(16) { 10f }, FloatArray(16) { 30f }) > FaceEngine.VIDEO_STATIC_DIFF_THRESHOLD)
 
+        // Verify IoU box matching used for v3 -> v2 label/rejection transfer
+        assertEquals(1.0f, FaceEngine.boxIou(0.1f, 0.1f, 0.5f, 0.5f, 0.1f, 0.1f, 0.5f, 0.5f), 1e-4f)
+        assertTrue(FaceEngine.boxIou(0.1f, 0.1f, 0.5f, 0.5f, 0.12f, 0.12f, 0.52f, 0.52f) >= FaceEngine.TRANSFER_IOU_THRESHOLD)
+        assertEquals(0.0f, FaceEngine.boxIou(0.0f, 0.0f, 0.2f, 0.2f, 0.5f, 0.5f, 0.7f, 0.7f), 1e-4f)
+
         val baseFace = com.djgallery.app.data.local.FaceEntity(
             mediaStoreId = 1L,
             leftNorm = 0.1f, topNorm = 0.1f, rightNorm = 0.3f, bottomNorm = 0.3f,

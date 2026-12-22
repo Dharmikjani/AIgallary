@@ -270,15 +270,47 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
     if updates:
         conn.executemany("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", updates)
 
-    # Merge close unnamed clusters
-    active_map = {cp.person_id: cp for cp in cluster_persons}
-    ids = list(active_map.keys())
-    for i in range(len(ids)):
-        id_a = ids[i]
-        if id_a not in active_map or not active_map[id_a].anchors:
-            continue
-        for j in range(i + 1, len(ids)):
-            id_b = ids[j]
+    # Merge close unnamed clusters using vectorized NumPy BLAS blocks (fast even at 45k photos)
+    active_map = {cp.person_id: cp for cp in cluster_persons if cp.anchors}
+    ids = [pid for pid in active_map.keys() if active_map[pid].anchors]
+    if len(ids) > 1:
+        # Build one contiguous array of up to 6 normalized anchors per cluster + cluster index ranges
+        emb_dim = active_map[ids[0]].anchors[0].embedding.shape[0]
+        max_anchors = 6
+        padded = np.zeros((len(ids), max_anchors, emb_dim), dtype=np.float32)
+        is_named_arr = np.zeros(len(ids), dtype=bool)
+        for idx, pid in enumerate(ids):
+            cp = active_map[pid]
+            is_named_arr[idx] = cp.is_named
+            for k, anc in enumerate(cp.anchors[:max_anchors]):
+                padded[idx, k] = anc.embedding
+
+        flat_anchors = padded.reshape(len(ids) * max_anchors, emb_dim)
+        candidate_pairs: List[Tuple[float, int, int]] = []
+        block_size = 256
+        for i0 in range(0, len(ids), block_size):
+            i1 = min(len(ids), i0 + block_size)
+            a_block = flat_anchors[i0 * max_anchors : i1 * max_anchors]
+            # Multiply against all j >= i0 in BLAS (huge speedup vs pure-Python nested loop)
+            b_block = flat_anchors[i0 * max_anchors :]
+            sim_raw = a_block @ b_block.T
+            n_a = i1 - i0
+            n_b = len(ids) - i0
+            sim_max = sim_raw.reshape(n_a, max_anchors, n_b, max_anchors).max(axis=(1, 3))
+            rows, cols = np.where(sim_max >= merge_t)
+            for r, c in zip(rows.tolist(), cols.tolist()):
+                gi = i0 + r
+                gj = i0 + c
+                if gj <= gi:
+                    continue
+                if is_named_arr[gi] and is_named_arr[gj]:
+                    continue
+                candidate_pairs.append((float(sim_max[r, c]), gi, gj))
+
+        candidate_pairs.sort(key=lambda t: t[0], reverse=True)
+        for _, gi, gj in candidate_pairs:
+            id_a = ids[gi]
+            id_b = ids[gj]
             if id_a not in active_map or id_b not in active_map:
                 continue
             pa, pb = active_map[id_a], active_map[id_b]
@@ -289,20 +321,12 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
                 id_a in blocked_map.get(f.face_id, set()) for f in faces_b
             ):
                 continue
-            best_sim = max(
-                cosine_similarity(a.embedding, b.embedding)
-                for a in pa.anchors[:6]
-                for b in pb.anchors[:6]
-            )
-            if best_sim >= merge_t:
-                target, source = (id_b, id_a) if (pb.is_named and not pa.is_named) else (id_a, id_b)
-                _merge_two_db(conn, source, target)
-                combined = seeded.get(target, []) + seeded.pop(source, [])
-                seeded[target] = combined
-                active_map.pop(source, None)
-                active_map[target] = ClusterPerson(target, named_map.get(target, False), select_diverse_anchors(combined))
-                if target == id_b:
-                    break
+            target, source = (id_b, id_a) if (pb.is_named and not pa.is_named) else (id_a, id_b)
+            _merge_two_db(conn, source, target)
+            combined = seeded.get(target, []) + seeded.pop(source, [])
+            seeded[target] = combined
+            active_map.pop(source, None)
+            active_map[target] = ClusterPerson(target, named_map.get(target, False), select_diverse_anchors(combined))
 
     delete_empty_unnamed_persons(conn)
     conn.commit()

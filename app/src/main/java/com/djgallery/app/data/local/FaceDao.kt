@@ -65,8 +65,19 @@ interface FaceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFaces(faces: List<FaceEntity>): List<Long>
 
-    @Query("DELETE FROM faces WHERE mediaStoreId = :mediaStoreId AND isManualBox = 0")
-    suspend fun deleteAutoFacesForMedia(mediaStoreId: Long)
+    @Query(
+        """
+        DELETE FROM faces
+        WHERE mediaStoreId = :mediaStoreId
+          AND modelVersion = :modelVersion
+          AND isManualBox = 0
+          AND assignmentSource = 0
+        """
+    )
+    suspend fun deleteAutoFacesForMedia(mediaStoreId: Long, modelVersion: Int)
+
+    @Query("SELECT * FROM negative_constraints WHERE faceId = :faceId")
+    suspend fun getNegativeConstraintsForFace(faceId: Long): List<NegativeConstraintEntity>
 
     @Query("UPDATE faces SET personId = :personId, assignmentSource = :source WHERE faceId = :faceId")
     suspend fun updateFaceAssignment(faceId: Long, personId: Long?, source: Int)

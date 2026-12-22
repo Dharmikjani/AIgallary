@@ -1118,9 +1118,39 @@
                 <div><strong>Skip clutter in face scan</strong><div class="person-count">Screenshots, receipts, WhatsApp images (default OFF)</div></div>
                 <button class="switch ${s.skip_clutter ? "on" : ""}" id="swClut"></button>
               </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn" id="exportCurationBtn">⬇ Export Backup</button>
+                <button class="btn" id="importCurationBtn">⬆ Import Backup</button>
+                <input type="file" id="importCurationInput" accept="application/json" style="display:none" />
+              </div>
             </div>
           </div>
         `;
+        $("exportCurationBtn").onclick = async () => {
+          const data = await api("/api/curation/export");
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `dj_gallery_backup_${new Date().toISOString().slice(0,10)}.json`;
+          a.click();
+          URL.revokeObjectURL(url);
+          showSnackbar(`Exported ${data.persons.length} named people & ${data.labels.length} labels`);
+        };
+        $("importCurationBtn").onclick = () => $("importCurationInput").click();
+        $("importCurationInput").onchange = async e => {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          try {
+            const parsed = JSON.parse(await file.text());
+            const res = await api("/api/curation/import", { method: "POST", body: JSON.stringify(parsed) });
+            showSnackbar(`Restored ${res.restored_persons} people & ${res.restored_labels} face labels`);
+            await refreshOverview(); render();
+          } catch (err) {
+            showSnackbar(`Import failed: ${err.message}`);
+          }
+          e.target.value = "";
+        };
         $("settingsAddBtn").onclick = addFolderInteractive;
         $("refreshFoldersBtn").onclick = async () => { const r = await api("/api/folders/refresh", { method: "POST" }); showSnackbar(`Found ${r.added_items} new items`); await refreshOverview(); render(); };
         $("rescanAllBtn").onclick = async () => { await api("/api/scan/rescan", { method: "POST" }); showSnackbar("Full rescan started"); state.tab = "people"; await refreshOverview(); render(); };

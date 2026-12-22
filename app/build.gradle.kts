@@ -16,9 +16,6 @@ android {
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
-        }
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -26,6 +23,9 @@ android {
 
     buildTypes {
         release {
+            ndk {
+                abiFilters += listOf("arm64-v8a")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -34,6 +34,9 @@ android {
             )
         }
         debug {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
             isMinifyEnabled = false
         }
     }

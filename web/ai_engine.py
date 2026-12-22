@@ -437,6 +437,12 @@ class FaceEngine:
         if not cap.isOpened():
             return 0, 0, 0, None, []
         try:
+            # Respect vertical phone video rotation metadata (.mp4/.mov) when supported by OpenCV
+            if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                try:
+                    cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                except Exception:
+                    pass
             fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
             frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)

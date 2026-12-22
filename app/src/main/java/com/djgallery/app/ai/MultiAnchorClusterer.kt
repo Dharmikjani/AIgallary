@@ -368,11 +368,13 @@ class FaceClusteringManager(
             val toMerge = sourceIds.filter { it != targetId }.distinct()
             if (toMerge.isEmpty()) return@withContext MergeResult(0, 0)
 
-            faceDao.reassignAllPersonFaces(toMerge, targetId)
-            faceDao.moveNegativeConstraints(toMerge, targetId)
-            faceDao.deleteNegativeConstraintsForPersons(toMerge)
+            toMerge.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+                faceDao.reassignAllPersonFaces(chunk, targetId)
+                faceDao.moveNegativeConstraints(chunk, targetId)
+                faceDao.deleteNegativeConstraintsForPersons(chunk)
+                personDao.deletePersons(chunk)
+            }
             faceDao.deleteSelfNegativeConstraints(targetId)
-            personDao.deletePersons(toMerge)
 
             // Immediately build refreshed 12 anchors for target and auto-pull matching 1-photo unnamed faces
             val allFaces = faceDao.getAllActiveFaces()
@@ -540,7 +542,9 @@ class FaceClusteringManager(
                     )
                 }
             }
-            faceDao.updateFacesAssignment(faceIds, newPersonId, FaceEntity.SOURCE_USER_CONFIRMED)
+            faceIds.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+                faceDao.updateFacesAssignment(chunk, newPersonId, FaceEntity.SOURCE_USER_CONFIRMED)
+            }
             personDao.deleteEmptyUnnamedPersons()
             newPersonId
         }
@@ -740,5 +744,9 @@ class FaceClusteringManager(
             isLockedAssignment = f.assignmentSource != FaceEntity.SOURCE_AUTO,
             isIgnored = f.isIgnored
         )
+    }
+
+    private companion object {
+        const val SQL_CHUNK_SIZE = 450
     }
 }

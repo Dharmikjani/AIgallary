@@ -44,6 +44,8 @@ fun SettingsBottomSheet(
     onSyncMediaStore: () -> Unit,
     onReclusterAll: () -> Unit,
     onRescanAll: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -193,6 +195,30 @@ fun SettingsBottomSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Rescan All")
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onExportBackup()
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Export Backup")
+                }
+                OutlinedButton(
+                    onClick = {
+                        onImportBackup()
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Import Backup")
                 }
             }
 

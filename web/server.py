@@ -1,5 +1,6 @@
 import mimetypes
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -54,6 +55,74 @@ app = FastAPI(title="DJ Gallery Desktop", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 engine = FaceEngine()
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def _load_transfer_candidates(conn: sqlite3.Connection, media_id: int, active_model_ver: int) -> list[dict[str, Any]]:
+    """Load existing labeled faces from OTHER model_versions so upgrades (v3 -> v2) preserve user curation."""
+    rows = conn.execute(
+        """
+        SELECT f.face_id, f.left_norm, f.top_norm, f.right_norm, f.bottom_norm,
+               f.person_id, f.assignment_source, f.video_timestamp_ms,
+               p.name AS person_name
+        FROM faces f
+        LEFT JOIN persons p ON f.person_id = p.person_id
+        WHERE f.media_id = ?
+          AND f.model_version != ?
+          AND f.is_ignored = 0
+          AND (f.assignment_source != 0 OR p.name IS NOT NULL)
+        """,
+        (media_id, active_model_ver),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        blocked = [
+            int(br["blocked_person_id"])
+            for br in conn.execute(
+                "SELECT blocked_person_id FROM negative_constraints WHERE face_id = ?",
+                (int(r["face_id"]),),
+            ).fetchall()
+        ]
+        out.append({
+            "box": (float(r["left_norm"]), float(r["top_norm"]), float(r["right_norm"]), float(r["bottom_norm"])),
+            "person_id": int(r["person_id"]) if r["person_id"] is not None else None,
+            "assignment_source": int(r["assignment_source"]),
+            "has_name": r["person_name"] is not None,
+            "video_timestamp_ms": r["video_timestamp_ms"],
+            "blocked_person_ids": blocked,
+        })
+    return out
+
+
+def _match_transfer_label(
+    candidates: list[dict[str, Any]],
+    box: tuple[float, float, float, float],
+    video_timestamp_ms: Optional[int],
+    iou_thresh: float = 0.65,
+) -> Optional[dict[str, Any]]:
+    best: Optional[dict[str, Any]] = None
+    best_iou = iou_thresh
+    for c in candidates:
+        if video_timestamp_ms is not None and c["video_timestamp_ms"] is not None:
+            if abs(int(video_timestamp_ms) - int(c["video_timestamp_ms"])) > 1500:
+                continue
+        iou = _box_iou(box, c["box"])
+        if iou >= best_iou:
+            best_iou = iou
+            best = c
+    return best
 
 
 class ScanController:
@@ -177,7 +246,13 @@ class ScanController:
                         continue
 
                     try:
-                        conn.execute("DELETE FROM faces WHERE media_id = ?", (media_id,))
+                        # Preserve other model versions and user-confirmed/manual faces!
+                        transfer_cands = _load_transfer_candidates(conn, media_id, model_ver)
+                        conn.execute(
+                            "DELETE FROM faces WHERE media_id = ? AND model_version = ? AND assignment_source = 0",
+                            (media_id, model_ver),
+                        )
+                        size_bytes = int(row["size_bytes"] or 0)
                         extracted = []
                         if is_video:
                             dur_ms, vw, vh, thumb_bgr, extracted = engine.process_video_file(
@@ -213,9 +288,9 @@ class ScanController:
                                 (w, h, dhash, sharp, media_id),
                             )
 
-                            # Exact duplicate skip: reuse existing faces/embeddings from an identical scanned image
+                            # Exact duplicate skip: require non-zero dHash + size_bytes + aspect ratio match
                             dup_row = None
-                            if dhash != 0:
+                            if dhash != 0 and size_bytes > 0:
                                 dup_row = conn.execute(
                                     """
                                     SELECT media_id, width, height FROM media_items
@@ -223,10 +298,11 @@ class ScanController:
                                       AND face_scan_model_version = ?
                                       AND is_video = 0
                                       AND dhash = ?
+                                      AND size_bytes = ?
                                       AND media_id != ?
                                     LIMIT 1
                                     """,
-                                    (model_ver, dhash, media_id),
+                                    (model_ver, dhash, size_bytes, media_id),
                                 ).fetchone()
 
                             if dup_row is not None and abs((w / max(1, h)) - (int(dup_row["width"] or w) / max(1, int(dup_row["height"] or h)))) < 0.02:
@@ -284,13 +360,24 @@ class ScanController:
                             )
 
                         for f in extracted:
+                            matched_prev = _match_transfer_label(
+                                transfer_cands,
+                                (f.left_norm, f.top_norm, f.right_norm, f.bottom_norm),
+                                f.video_timestamp_ms,
+                            )
+                            init_pid = matched_prev["person_id"] if matched_prev is not None else None
+                            init_src = (
+                                matched_prev["assignment_source"]
+                                if (matched_prev is not None and matched_prev["assignment_source"] != 0)
+                                else 0
+                            )
                             cur = conn.execute(
                                 """
                                 INSERT INTO faces (
                                     media_id, left_norm, top_norm, right_norm, bottom_norm,
                                     det_score, quality_score, embedding, person_id,
                                     assignment_source, is_ignored, model_version, video_timestamp_ms
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?)
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                                 """,
                                 (
                                     media_id,
@@ -301,13 +388,22 @@ class ScanController:
                                     f.det_score,
                                     f.quality_score,
                                     encode_vec(f.embedding),
+                                    init_pid,
+                                    init_src,
                                     model_ver,
                                     f.video_timestamp_ms,
                                 ),
                             )
                             fid = int(cur.lastrowid)
+                            if matched_prev is not None:
+                                for bpid in matched_prev["blocked_person_ids"]:
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
+                                        (fid, bpid),
+                                    )
                             cv2.imwrite(str(FACE_CROPS_DIR / f"{fid}.jpg"), f.crop_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                            batch_new_ids.append(fid)
+                            if init_src == 0:
+                                batch_new_ids.append(fid)
                             total_new_faces += 1
 
                         conn.execute(
@@ -1112,6 +1208,186 @@ def api_cleanup():
         ).fetchall()
         items = [dict(r) for r in rows]
         return {"groups": group_near_duplicates(items, max_distance=8)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/curation/export")
+def api_export_curation():
+    """Export durable person names, flags, confirmed/manual assignments & rejections as portable JSON."""
+    conn = connect()
+    try:
+        persons_rows = conn.execute(
+            "SELECT person_id, name, is_hidden, is_pinned, cover_face_id FROM persons WHERE name IS NOT NULL OR is_pinned = 1 OR is_hidden = 1"
+        ).fetchall()
+        person_by_id = {int(r["person_id"]): r for r in persons_rows}
+        persons_out = [
+            {
+                "name": r["name"],
+                "is_hidden": bool(r["is_hidden"]),
+                "is_pinned": bool(r["is_pinned"]),
+            }
+            for r in persons_rows
+            if r["name"]
+        ]
+
+        face_rows = conn.execute(
+            """
+            SELECT f.face_id, f.left_norm, f.top_norm, f.right_norm, f.bottom_norm,
+                   f.assignment_source, f.is_ignored, f.video_timestamp_ms, f.model_version,
+                   p.name AS person_name,
+                   m.file_name, m.size_bytes, m.dhash, m.date_taken_ms
+            FROM faces f
+            INNER JOIN media_items m ON m.media_id = f.media_id
+            LEFT JOIN persons p ON p.person_id = f.person_id
+            WHERE f.assignment_source != 0 OR p.name IS NOT NULL OR f.is_ignored = 1
+            """
+        ).fetchall()
+
+        labels_out = []
+        for fr in face_rows:
+            blocked_names = [
+                str(br["name"])
+                for br in conn.execute(
+                    """
+                    SELECT p.name FROM negative_constraints nc
+                    INNER JOIN persons p ON p.person_id = nc.blocked_person_id
+                    WHERE nc.face_id = ? AND p.name IS NOT NULL
+                    """,
+                    (int(fr["face_id"]),),
+                ).fetchall()
+            ]
+            if not fr["person_name"] and not blocked_names and not fr["is_ignored"] and fr["assignment_source"] == 0:
+                continue
+            labels_out.append({
+                "file_name": fr["file_name"],
+                "size_bytes": int(fr["size_bytes"] or 0),
+                "dhash": int(fr["dhash"]) if fr["dhash"] is not None else None,
+                "date_taken_ms": int(fr["date_taken_ms"] or 0),
+                "box": [
+                    round(float(fr["left_norm"]), 4),
+                    round(float(fr["top_norm"]), 4),
+                    round(float(fr["right_norm"]), 4),
+                    round(float(fr["bottom_norm"]), 4),
+                ],
+                "video_timestamp_ms": fr["video_timestamp_ms"],
+                "person_name": fr["person_name"],
+                "assignment_source": int(fr["assignment_source"]),
+                "is_ignored": bool(fr["is_ignored"]),
+                "blocked_person_names": blocked_names,
+            })
+
+        return {
+            "schema_version": 1,
+            "exported_at_ms": now_ms(),
+            "persons": persons_out,
+            "labels": labels_out,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/curation/import")
+def api_import_curation(payload: dict[str, Any]):
+    """Restore exported curation JSON onto matching media items (durable match by dhash+size or file_name+size)."""
+    conn = connect()
+    try:
+        persons_in = payload.get("persons") or []
+        labels_in = payload.get("labels") or []
+
+        def ensure_person(name: str, is_hidden: bool = False, is_pinned: bool = False) -> int:
+            row = conn.execute("SELECT person_id FROM persons WHERE name = ? LIMIT 1", (name,)).fetchone()
+            if row:
+                pid = int(row["person_id"])
+                if is_hidden or is_pinned:
+                    conn.execute(
+                        "UPDATE persons SET is_hidden = MAX(is_hidden, ?), is_pinned = MAX(is_pinned, ?) WHERE person_id = ?",
+                        (1 if is_hidden else 0, 1 if is_pinned else 0, pid),
+                    )
+                return pid
+            cur = conn.execute(
+                "INSERT INTO persons (name, is_hidden, is_pinned, created_at_ms) VALUES (?, ?, ?, ?)",
+                (name, 1 if is_hidden else 0, 1 if is_pinned else 0, now_ms()),
+            )
+            return int(cur.lastrowid)
+
+        restored_persons = 0
+        for p in persons_in:
+            nm = (p.get("name") or "").strip()
+            if nm:
+                ensure_person(nm, bool(p.get("is_hidden")), bool(p.get("is_pinned")))
+                restored_persons += 1
+
+        restored_labels = 0
+        for lb in labels_in:
+            dhash = lb.get("dhash")
+            size_bytes = int(lb.get("size_bytes") or 0)
+            fname = lb.get("file_name") or ""
+            m_row = None
+            if dhash is not None and dhash != 0 and size_bytes > 0:
+                m_row = conn.execute(
+                    "SELECT media_id FROM media_items WHERE dhash = ? AND size_bytes = ? LIMIT 1",
+                    (int(dhash), size_bytes),
+                ).fetchone()
+            if m_row is None and fname and size_bytes > 0:
+                m_row = conn.execute(
+                    "SELECT media_id FROM media_items WHERE file_name = ? AND size_bytes = ? LIMIT 1",
+                    (fname, size_bytes),
+                ).fetchone()
+            if m_row is None:
+                continue
+
+            box = lb.get("box") or []
+            if len(box) != 4:
+                continue
+            target_box = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            ts_ms = lb.get("video_timestamp_ms")
+
+            face_candidates = conn.execute(
+                "SELECT face_id, left_norm, top_norm, right_norm, bottom_norm, video_timestamp_ms FROM faces WHERE media_id = ?",
+                (int(m_row["media_id"]),),
+            ).fetchall()
+            matched_fids = []
+            for fc in face_candidates:
+                if ts_ms is not None and fc["video_timestamp_ms"] is not None:
+                    if abs(int(ts_ms) - int(fc["video_timestamp_ms"])) > 1500:
+                        continue
+                iou = _box_iou(
+                    target_box,
+                    (float(fc["left_norm"]), float(fc["top_norm"]), float(fc["right_norm"]), float(fc["bottom_norm"])),
+                )
+                if iou >= 0.65:
+                    matched_fids.append(int(fc["face_id"]))
+
+            if not matched_fids:
+                continue
+
+            p_name = (lb.get("person_name") or "").strip()
+            pid = ensure_person(p_name) if p_name else None
+            is_ignored = bool(lb.get("is_ignored"))
+            src = int(lb.get("assignment_source") or 0)
+            blocked_names = lb.get("blocked_person_names") or []
+
+            for fid in matched_fids:
+                if is_ignored:
+                    conn.execute("UPDATE faces SET is_ignored = 1, person_id = NULL WHERE face_id = ?", (fid,))
+                elif pid is not None:
+                    conn.execute(
+                        "UPDATE faces SET person_id = ?, assignment_source = MAX(assignment_source, ?) WHERE face_id = ?",
+                        (pid, max(1, src), fid),
+                    )
+                for bname in blocked_names:
+                    clean_b = (bname or "").strip()
+                    if clean_b:
+                        bpid = ensure_person(clean_b)
+                        conn.execute(
+                            "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
+                            (fid, bpid),
+                        )
+            restored_labels += len(matched_fids)
+
+        conn.commit()
+        return {"ok": True, "restored_persons": restored_persons, "restored_labels": restored_labels}
     finally:
         conn.close()
 
