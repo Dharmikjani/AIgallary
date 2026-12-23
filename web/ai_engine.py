@@ -267,7 +267,7 @@ class ScrfdDetector:
         return self._nms(candidates, nms_thresh)
 
     @staticmethod
-    def _nms(boxes: List[DetectedFace], iou_thresh: float) -> List[DetectedFace]:
+    def _nms(boxes: List[DetectedFace], iou_thresh: float, iom_thresh: float = 0.0) -> List[DetectedFace]:
         if len(boxes) <= 1:
             return boxes
         boxes = sorted(boxes, key=lambda b: b.score, reverse=True)
@@ -277,7 +277,7 @@ class ScrfdDetector:
             if suppressed[i]:
                 continue
             kept.append(a)
-            area_a = (a.right - a.left) * (a.bottom - a.top)
+            area_a = max(1e-6, (a.right - a.left) * (a.bottom - a.top))
             for j in range(i + 1, len(boxes)):
                 if suppressed[j]:
                     continue
@@ -289,8 +289,10 @@ class ScrfdDetector:
                 inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
                 if inter <= 0.0:
                     continue
-                area_b = (b.right - b.left) * (b.bottom - b.top)
-                if inter / max(1e-6, area_a + area_b - inter) > iou_thresh:
+                area_b = max(1e-6, (b.right - b.left) * (b.bottom - b.top))
+                iou = inter / max(1e-6, area_a + area_b - inter)
+                iom = inter / min(area_a, area_b)
+                if iou > iou_thresh or (iom_thresh > 0.0 and iom > iom_thresh):
                     suppressed[j] = True
         return kept
 
@@ -403,7 +405,8 @@ class FaceEngine:
                             keypoints=shifted_kps,
                         )
                     )
-            dets = ScrfdDetector._nms(combined, 0.40)
+            # Use IoU + IoM (Intersection over Minimum) so tile-clipped duplicate faces are always suppressed
+            dets = ScrfdDetector._nms(combined, iou_thresh=0.35, iom_thresh=0.55)
 
         results: List[ExtractedFace] = []
         for d in dets:

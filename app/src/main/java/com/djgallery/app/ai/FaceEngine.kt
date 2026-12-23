@@ -183,7 +183,8 @@ class FaceEngine(
                     )
                 }
             }
-            detections = applyFaceNms(combined, 0.40f)
+            // Use IoU + IoM (Intersection over Minimum) so tile-clipped duplicate faces are always suppressed
+            detections = applyFaceNms(combined, iouThreshold = 0.35f, iomThreshold = 0.55f)
         }
         val w = rgbImage.width.toFloat()
         val h = rgbImage.height.toFloat()
@@ -653,7 +654,11 @@ class FaceEngine(
             return inter / max(1e-6f, areaA + areaB - inter)
         }
 
-        private fun applyFaceNms(boxes: List<DetectedFace>, iouThreshold: Float): List<DetectedFace> {
+        private fun applyFaceNms(
+            boxes: List<DetectedFace>,
+            iouThreshold: Float,
+            iomThreshold: Float = 0f
+        ): List<DetectedFace> {
             if (boxes.size <= 1) return boxes
             val sorted = boxes.sortedByDescending { it.score }
             val suppressed = BooleanArray(sorted.size)
@@ -661,11 +666,21 @@ class FaceEngine(
             for (i in sorted.indices) {
                 if (suppressed[i]) continue
                 val a = sorted[i]
+                val areaA = max(1e-6f, (a.right - a.left) * (a.bottom - a.top))
                 kept.add(a)
                 for (j in (i + 1) until sorted.size) {
                     if (suppressed[j]) continue
                     val b = sorted[j]
-                    if (boxIou(a.left, a.top, a.right, a.bottom, b.left, b.top, b.right, b.bottom) > iouThreshold) {
+                    val ix1 = max(a.left, b.left)
+                    val iy1 = max(a.top, b.top)
+                    val ix2 = min(a.right, b.right)
+                    val iy2 = min(a.bottom, b.bottom)
+                    val inter = max(0f, ix2 - ix1) * max(0f, iy2 - iy1)
+                    if (inter <= 0f) continue
+                    val areaB = max(1e-6f, (b.right - b.left) * (b.bottom - b.top))
+                    val iou = inter / max(1e-6f, areaA + areaB - inter)
+                    val iom = inter / min(areaA, areaB)
+                    if (iou > iouThreshold || (iomThreshold > 0f && iom > iomThreshold)) {
                         suppressed[j] = true
                     }
                 }

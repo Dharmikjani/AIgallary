@@ -31,11 +31,11 @@ data class ModelClusterThresholds(
 ) {
     companion object {
         fun forModel(modelVersion: Int, strictness: StrictnessLevel): ModelClusterThresholds {
-            return if (modelVersion == 3) { // Fast (w600k_mbf, RGB) — calibrated on 18k-face gallery
+            return if (modelVersion == 3) { // Fast (w600k_mbf, RGB) — calibrated on 584-photo labeled eval
                 when (strictness) {
-                    StrictnessLevel.STRICT -> ModelClusterThresholds(0.54f, 0.60f, 0.38f, 0.72f, 0.03f, 0.03f)
-                    StrictnessLevel.BALANCED -> ModelClusterThresholds(0.45f, 0.52f, 0.38f, 0.72f, 0.03f, 0.03f)
-                    StrictnessLevel.LOOSE -> ModelClusterThresholds(0.38f, 0.45f, 0.38f, 0.72f, 0.03f, 0.03f)
+                    StrictnessLevel.STRICT -> ModelClusterThresholds(0.42f, 0.48f, 0.28f, 0.60f, 0.03f, 0.03f)
+                    StrictnessLevel.BALANCED -> ModelClusterThresholds(0.36f, 0.42f, 0.28f, 0.60f, 0.03f, 0.03f)
+                    StrictnessLevel.LOOSE -> ModelClusterThresholds(0.30f, 0.36f, 0.28f, 0.60f, 0.03f, 0.03f)
                 }
             } else { // Extreme (AdaFace IR-101, BGR, v2)
                 when (strictness) {

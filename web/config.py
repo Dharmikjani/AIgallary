@@ -44,12 +44,12 @@ STRICTNESS_LEVELS = {
 
 # Per-recognizer calibrated thresholds (w600k_mbf v3 vs AdaFace IR-101 v2 have different cosine spreads)
 MODEL_THRESHOLDS = {
-    3: {  # Fast (w600k_mbf, RGB) — calibrated from live gallery benchmark (18k faces)
-        "strict": {"assign": 0.54, "merge": 0.60},
-        "balanced": {"assign": 0.45, "merge": 0.52},
-        "broad": {"assign": 0.38, "merge": 0.45},
-        "snn_min_sim": 0.38,
-        "same_photo_allow_sim": 0.72,
+    3: {  # Fast (w600k_mbf, RGB) — calibrated on 584-photo labeled eval (82,910 diff / 4,661 same pairs)
+        "strict": {"assign": 0.42, "merge": 0.48},
+        "balanced": {"assign": 0.36, "merge": 0.42},
+        "broad": {"assign": 0.30, "merge": 0.36},
+        "snn_min_sim": 0.28,
+        "same_photo_allow_sim": 0.60,
         "margin_min": 0.03,
         "event_burst_bonus": 0.03,
     },
