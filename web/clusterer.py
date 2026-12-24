@@ -7,6 +7,8 @@ import numpy as np
 
 from ai_engine import cosine_similarity, l2_normalize
 from config import (
+    CORE_MAX_BBOX_AR,
+    CORE_MIN_DET_SCORE,
     CORE_PHOTO_MIN_QUALITY,
     CORE_VIDEO_MIN_QUALITY,
     EVENT_BURST_WINDOW_MS,
@@ -42,6 +44,13 @@ class ClusterFace:
     media_id: int = 0
     is_video: bool = False
     date_taken_ms: int = 0
+    det_score: float = 1.0
+    bbox_ar: float = 0.75
+
+
+def _is_core_eligible(cf: ClusterFace) -> bool:
+    """Reject weak/occluded or wide/tilted/edge-clipped detections from Stage-1 core & merge."""
+    return cf.det_score >= CORE_MIN_DET_SCORE and cf.bbox_ar <= CORE_MAX_BBOX_AR
 
 
 @dataclass
@@ -275,6 +284,15 @@ def _row_to_cf(row: sqlite3.Row, model_version: int) -> Optional[ClusterFace]:
     if emb.size == 0:
         return None
     keys = row.keys()
+    det_score = float(row["det_score"]) if "det_score" in keys else 1.0
+    bbox_ar = 0.75
+    if "media_width" in keys and "media_height" in keys:
+        mw = float(row["media_width"] or 0.0)
+        mh = float(row["media_height"] or 0.0)
+        if mw > 0.0 and mh > 0.0:
+            bw = max(1e-6, float(row["right_norm"] - row["left_norm"]) * mw)
+            bh = max(1e-6, float(row["bottom_norm"] - row["top_norm"]) * mh)
+            bbox_ar = bw / bh
     return ClusterFace(
         face_id=int(row["face_id"]),
         embedding=emb,
@@ -285,13 +303,15 @@ def _row_to_cf(row: sqlite3.Row, model_version: int) -> Optional[ClusterFace]:
         media_id=int(row["media_id"]) if "media_id" in keys else 0,
         is_video=bool(row["is_video"]) if "is_video" in keys else False,
         date_taken_ms=int(row["date_taken_ms"] or 0) if "date_taken_ms" in keys else 0,
+        det_score=det_score,
+        bbox_ar=bbox_ar,
     )
 
 
 def _fetch_faces_with_media(conn: sqlite3.Connection, model_version: int) -> List[sqlite3.Row]:
     return conn.execute(
         """
-        SELECT f.*, m.is_video, m.date_taken_ms
+        SELECT f.*, m.is_video, m.date_taken_ms, m.width AS media_width, m.height AS media_height
         FROM faces f
         INNER JOIN media_items m ON m.media_id = f.media_id
         WHERE f.is_ignored = 0 AND f.model_version = ?
@@ -521,6 +541,7 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
     stage1_photo_auto: List[ClusterFace] = []
     stage1b_video_auto: List[ClusterFace] = []
     stage2_lowq_auto: List[ClusterFace] = []
+    core_ids: Set[int] = set()
 
     for r in all_rows:
         cf = _row_to_cf(r, model_version)
@@ -529,10 +550,13 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
         is_named = cf.person_id is not None and named_map.get(cf.person_id, False)
         if (cf.is_locked or is_named) and cf.person_id is not None:
             locked_faces.append(cf)
-        elif not cf.is_video and cf.quality_score >= CORE_PHOTO_MIN_QUALITY:
+            core_ids.add(cf.face_id)
+        elif not cf.is_video and cf.quality_score >= CORE_PHOTO_MIN_QUALITY and _is_core_eligible(cf):
             stage1_photo_auto.append(cf)
-        elif cf.is_video and cf.quality_score >= CORE_VIDEO_MIN_QUALITY:
+            core_ids.add(cf.face_id)
+        elif cf.is_video and cf.quality_score >= CORE_VIDEO_MIN_QUALITY and _is_core_eligible(cf):
             stage1b_video_auto.append(cf)
+            core_ids.add(cf.face_id)
         else:
             stage2_lowq_auto.append(cf)
 
@@ -678,12 +702,15 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
     if updates:
         conn.executemany("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", updates)
 
-    # Final vectorized spherical average-linkage merge pass (no single-anchor snowballing!)
-    active_map: Dict[int, ClusterPerson] = {
-        pid: _build_cluster_person(pid, named_map.get(pid, False), lst)
-        for pid, lst in seeded.items()
-        if lst
-    }
+    # Final vectorized spherical average-linkage merge pass over core-backed clusters only
+    # (prevents weak/tilted/clipped attach-only faces from chaining or bridging two real people!)
+    active_map: Dict[int, ClusterPerson] = {}
+    for pid, lst in seeded.items():
+        if not lst:
+            continue
+        core_members = [f for f in lst if f.face_id in core_ids or f.is_locked]
+        if core_members:
+            active_map[pid] = _build_cluster_person(pid, named_map.get(pid, False), core_members)
     ids = [pid for pid, cp in active_map.items() if cp.centroid is not None and cp.anchors]
     if len(ids) > 1:
         emb_dim = active_map[ids[0]].centroid.shape[0]
@@ -733,7 +760,8 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
                 combined = seeded.get(target, []) + seeded.pop(source, [])
                 seeded[target] = combined
                 active_map.pop(source, None)
-                active_map[target] = _build_cluster_person(target, named_map.get(target, False), combined)
+                core_combined = [f for f in combined if f.face_id in core_ids or f.is_locked]
+                active_map[target] = _build_cluster_person(target, named_map.get(target, False), core_combined)
 
     delete_empty_unnamed_persons(conn)
     conn.commit()

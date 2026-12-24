@@ -53,12 +53,12 @@ MODEL_THRESHOLDS = {
         "margin_min": 0.03,
         "event_burst_bonus": 0.03,
     },
-    2: {  # Extreme (AdaFace IR-101, BGR)
-        "strict": {"assign": 0.52, "merge": 0.58},
-        "balanced": {"assign": 0.43, "merge": 0.50},
-        "broad": {"assign": 0.36, "merge": 0.43},
-        "snn_min_sim": 0.35,
-        "same_photo_allow_sim": 0.68,
+    2: {  # Extreme (AdaFace IR-101, BGR) — calibrated on 390 real solo faces (71,909 diff / 3,946 same pairs)
+        "strict": {"assign": 0.38, "merge": 0.44},
+        "balanced": {"assign": 0.32, "merge": 0.38},
+        "broad": {"assign": 0.28, "merge": 0.34},
+        "snn_min_sim": 0.26,
+        "same_photo_allow_sim": 0.60,
         "margin_min": 0.03,
         "event_burst_bonus": 0.03,
     },
@@ -66,6 +66,8 @@ MODEL_THRESHOLDS = {
 
 CORE_PHOTO_MIN_QUALITY = 0.42
 CORE_VIDEO_MIN_QUALITY = 0.50
+CORE_MIN_DET_SCORE = 0.58   # SCRFD bottom ~5% weak/occluded detections become attach-only
+CORE_MAX_BBOX_AR = 1.20     # Wide/tilted/edge-clipped face boxes (normal median=0.75, p95=1.00) become attach-only
 EVENT_BURST_WINDOW_MS = 120_000  # 2 minutes
 SNN_TOP_K = 20
 SNN_COS_WEIGHT = 0.72
@@ -84,8 +86,8 @@ def get_model_thresholds(model_version: int, strictness: str) -> dict:
         "event_burst_bonus": float(m["event_burst_bonus"]),
     }
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".heic", ".heif", ".gif"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".3gp"}
 ALL_EXTS = IMAGE_EXTS | VIDEO_EXTS
 
 CLUTTER_KEYWORDS = (

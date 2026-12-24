@@ -37,11 +37,11 @@ data class ModelClusterThresholds(
                     StrictnessLevel.BALANCED -> ModelClusterThresholds(0.36f, 0.42f, 0.28f, 0.60f, 0.03f, 0.03f)
                     StrictnessLevel.LOOSE -> ModelClusterThresholds(0.30f, 0.36f, 0.28f, 0.60f, 0.03f, 0.03f)
                 }
-            } else { // Extreme (AdaFace IR-101, BGR, v2)
+            } else { // Extreme (AdaFace IR-101, BGR, v2) — calibrated on 390 real solo faces
                 when (strictness) {
-                    StrictnessLevel.STRICT -> ModelClusterThresholds(0.52f, 0.58f, 0.35f, 0.68f, 0.03f, 0.03f)
-                    StrictnessLevel.BALANCED -> ModelClusterThresholds(0.43f, 0.50f, 0.35f, 0.68f, 0.03f, 0.03f)
-                    StrictnessLevel.LOOSE -> ModelClusterThresholds(0.36f, 0.43f, 0.35f, 0.68f, 0.03f, 0.03f)
+                    StrictnessLevel.STRICT -> ModelClusterThresholds(0.38f, 0.44f, 0.26f, 0.60f, 0.03f, 0.03f)
+                    StrictnessLevel.BALANCED -> ModelClusterThresholds(0.32f, 0.38f, 0.26f, 0.60f, 0.03f, 0.03f)
+                    StrictnessLevel.LOOSE -> ModelClusterThresholds(0.28f, 0.34f, 0.26f, 0.60f, 0.03f, 0.03f)
                 }
             }
         }
@@ -67,6 +67,8 @@ object MultiAnchorClusteringCore {
     const val SIMILAR_WRONG_FACE_THRESHOLD = 0.44f
     const val CORE_PHOTO_MIN_QUALITY = 0.42f
     const val CORE_VIDEO_MIN_QUALITY = 0.50f
+    const val CORE_MIN_DET_SCORE = 0.58f
+    const val CORE_MAX_BBOX_AR = 1.20f
     const val EVENT_BURST_WINDOW_MS = 120_000L
     const val SNN_TOP_K = 20
     const val SNN_COS_WEIGHT = 0.72f
@@ -87,8 +89,14 @@ object MultiAnchorClusteringCore {
         val isIgnored: Boolean,
         val mediaStoreId: Long = 0L,
         val isVideo: Boolean = false,
-        val dateTakenMs: Long = 0L
+        val dateTakenMs: Long = 0L,
+        val detScore: Float = 1f,
+        val bboxAspectRatio: Float = 0.75f
     )
+
+    fun isCoreEligible(cf: ClusterFace): Boolean {
+        return cf.detScore >= CORE_MIN_DET_SCORE && cf.bboxAspectRatio <= CORE_MAX_BBOX_AR
+    }
 
     data class ClusterPerson(
         val personId: Long,
@@ -526,19 +534,35 @@ class FaceClusteringManager(
 ) {
     private val mutex = Mutex()
 
-    private suspend fun loadMediaMeta(): Map<Long, Pair<Boolean, Long>> {
+    private data class MediaClusterMeta(
+        val isVideo: Boolean,
+        val dateTakenMs: Long,
+        val width: Int,
+        val height: Int
+    )
+
+    private suspend fun loadMediaMeta(): Map<Long, MediaClusterMeta> {
         val dao = mediaDao ?: return emptyMap()
-        return dao.getAllSnapshot().associate { it.mediaStoreId to (it.isVideo to it.dateTakenMs) }
+        return dao.getAllSnapshot().associate {
+            it.mediaStoreId to MediaClusterMeta(it.isVideo, it.dateTakenMs, it.width, it.height)
+        }
     }
 
     private fun toClusterFace(
         f: FaceEntity,
         modelVersion: Int,
-        mediaMeta: Map<Long, Pair<Boolean, Long>>
+        mediaMeta: Map<Long, MediaClusterMeta>
     ): MultiAnchorClusteringCore.ClusterFace? {
         if (f.modelVersion != modelVersion) return null
         val emb = f.embedding?.let { EmbeddingCodec.decode(it) } ?: return null
         val meta = mediaMeta[f.mediaStoreId]
+        val bboxAr = if (meta != null && meta.width > 0 && meta.height > 0) {
+            val bw = max(1e-6f, (f.rightNorm - f.leftNorm) * meta.width.toFloat())
+            val bh = max(1e-6f, (f.bottomNorm - f.topNorm) * meta.height.toFloat())
+            bw / bh
+        } else {
+            0.75f
+        }
         return MultiAnchorClusteringCore.ClusterFace(
             faceId = f.faceId,
             embedding = emb,
@@ -547,8 +571,10 @@ class FaceClusteringManager(
             isLockedAssignment = f.assignmentSource != FaceEntity.SOURCE_AUTO,
             isIgnored = f.isIgnored,
             mediaStoreId = f.mediaStoreId,
-            isVideo = meta?.first ?: (f.videoTimestampMs != null),
-            dateTakenMs = meta?.second ?: 0L
+            isVideo = meta?.isVideo ?: (f.videoTimestampMs != null),
+            dateTakenMs = meta?.dateTakenMs ?: 0L,
+            detScore = f.detScore,
+            bboxAspectRatio = bboxAr
         )
     }
 
@@ -890,17 +916,25 @@ class FaceClusteringManager(
             val stage1PhotoAuto = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
             val stage1bVideoAuto = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
             val stage2LowQAuto = ArrayList<MultiAnchorClusteringCore.ClusterFace>()
+            val coreIds = HashSet<Long>()
 
             for (cf in decoded) {
                 val pid = cf.personId
                 val isNamed = pid != null && personMap[pid]?.name != null
+                val coreOk = MultiAnchorClusteringCore.isCoreEligible(cf)
                 when {
-                    (cf.isLockedAssignment || isNamed) && pid != null ->
+                    (cf.isLockedAssignment || isNamed) && pid != null -> {
                         seededByPerson.getOrPut(pid) { mutableListOf() }.add(cf)
-                    !cf.isVideo && cf.qualityScore >= MultiAnchorClusteringCore.CORE_PHOTO_MIN_QUALITY ->
+                        coreIds.add(cf.faceId)
+                    }
+                    !cf.isVideo && cf.qualityScore >= MultiAnchorClusteringCore.CORE_PHOTO_MIN_QUALITY && coreOk -> {
                         stage1PhotoAuto.add(cf.copy(personId = null))
-                    cf.isVideo && cf.qualityScore >= MultiAnchorClusteringCore.CORE_VIDEO_MIN_QUALITY ->
+                        coreIds.add(cf.faceId)
+                    }
+                    cf.isVideo && cf.qualityScore >= MultiAnchorClusteringCore.CORE_VIDEO_MIN_QUALITY && coreOk -> {
                         stage1bVideoAuto.add(cf.copy(personId = null))
+                        coreIds.add(cf.faceId)
+                    }
                     else ->
                         stage2LowQAuto.add(cf.copy(personId = null))
                 }
@@ -988,7 +1022,8 @@ class FaceClusteringManager(
                 runGraphStage(unmatchedVideoCores)
             }
 
-            // Stage 2: Attach low-quality photo/video faces safely with margin gate
+            // Stage 2: Attach weak/low-q/tilted/clipped faces ONLY against frozen core clusters
+            // (unmatched weak faces stay isolated singletons so they never form mixed sink clusters)
             clusterPersons = seededByPerson.map { (pid, list) ->
                 MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, list)
             }.toMutableList()
@@ -1010,11 +1045,7 @@ class FaceClusteringManager(
                     personMap[newPid] = PersonEntity(personId = newPid)
                     newPid
                 }
-                val list = seededByPerson.getOrPut(targetId) { mutableListOf() }
-                list.add(cf.copy(personId = targetId))
-                if (matchedId == null) {
-                    clusterPersons.add(MultiAnchorClusteringCore.buildClusterPerson(targetId, false, list))
-                }
+                seededByPerson.getOrPut(targetId) { mutableListOf() }.add(cf.copy(personId = targetId))
             }
 
             // Persist all auto assignments
@@ -1025,11 +1056,13 @@ class FaceClusteringManager(
                 }
             }
 
-            // Final spherical average-linkage cluster merge pass
-            val finalPersons = seededByPerson.map { (pid, list) ->
-                MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, list)
+            // Final spherical average-linkage cluster merge pass over core-backed clusters only
+            val finalPersons = seededByPerson.mapNotNull { (pid, list) ->
+                val coreMembers = list.filter { it.faceId in coreIds || it.isLockedAssignment }
+                if (coreMembers.isEmpty()) null
+                else MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, coreMembers)
             }.toMutableList()
-            mergeCloseUnnamedClusters(finalPersons, seededByPerson, constraints, cfg.mergeThreshold, cfg.samePhotoAllowSim)
+            mergeCloseUnnamedClusters(finalPersons, seededByPerson, constraints, cfg.mergeThreshold, cfg.samePhotoAllowSim, coreIds)
             personDao.deleteEmptyUnnamedPersons()
         }
     }
@@ -1141,7 +1174,8 @@ class FaceClusteringManager(
         facesByPerson: MutableMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>,
         constraints: Map<Long, Set<Long>>,
         mergeThreshold: Float,
-        samePhotoAllowSim: Float
+        samePhotoAllowSim: Float,
+        coreIds: Set<Long>
     ) {
         val activeMap = clusterPersons.associateBy { it.personId }.toMutableMap()
         val ids = activeMap.keys.toList()
@@ -1189,10 +1223,11 @@ class FaceClusteringManager(
                     facesByPerson[target] = combined
                     facesByPerson.remove(source)
                     activeMap.remove(source)
+                    val coreCombined = combined.filter { it.faceId in coreIds || it.isLockedAssignment }
                     activeMap[target] = MultiAnchorClusteringCore.buildClusterPerson(
                         target,
                         activeMap[target]?.isNamed == true,
-                        combined
+                        coreCombined
                     )
                     if (target == idB) break
                 }
@@ -1202,7 +1237,7 @@ class FaceClusteringManager(
 
     private suspend fun buildClusterPersons(
         modelVersion: Int,
-        mediaMeta: Map<Long, Pair<Boolean, Long>>
+        mediaMeta: Map<Long, MediaClusterMeta>
     ): List<MultiAnchorClusteringCore.ClusterPerson> {
         val allPersons = personDao.getAllPersons()
         val allFaces = faceDao.getAllActiveFaces()

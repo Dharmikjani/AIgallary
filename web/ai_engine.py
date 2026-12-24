@@ -9,6 +9,13 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageOps
 
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
 from config import (
     DETECTOR_FILES,
     MAX_VIDEO_KEYFRAMES,

@@ -1460,6 +1460,11 @@ def get_thumb(media_id: int):
         raise HTTPException(status_code=404, detail="Media missing")
     if row["is_video"]:
         cap = cv2.VideoCapture(row["path"])
+        if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+            try:
+                cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+            except Exception:
+                pass
         ok, frame = cap.read()
         cap.release()
         if ok and frame is not None:
@@ -1490,8 +1495,35 @@ def get_full_file(media_id: int):
         conn.close()
     if not row or not os.path.isfile(row["path"]):
         raise HTTPException(status_code=404, detail="File not found")
-    mime, _ = mimetypes.guess_type(row["path"])
-    return FileResponse(row["path"], media_type=mime or "application/octet-stream")
+    fpath = row["path"]
+    ext = Path(fpath).suffix.lower()
+    if ext in {".heic", ".heif"}:
+        # Browsers on Windows rarely render HEIC natively; serve a crisp JPEG preview
+        img = load_image_bgr(fpath, max_dim=2048)
+        if img is not None:
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if ok:
+                from fastapi.responses import Response
+
+                return Response(content=buf.tobytes(), media_type="image/jpeg")
+    explicit_mimes = {
+        ".webp": "image/webp",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".jfif": "image/jpeg",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".mov": "video/quicktime",
+        ".3gp": "video/3gpp",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".avi": "video/x-msvideo",
+    }
+    mime = explicit_mimes.get(ext) or mimetypes.guess_type(fpath)[0]
+    return FileResponse(fpath, media_type=mime or "application/octet-stream")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 numpy>=1.24.0
 Pillow>=10.0.0
+pillow-heif>=0.16.0
 onnxruntime>=1.18.0
 # Optional Windows GPU offload (DirectML) — replace onnxruntime above with:
 # onnxruntime-directml>=1.18.0
