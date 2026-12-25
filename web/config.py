@@ -68,6 +68,7 @@ CORE_PHOTO_MIN_QUALITY = 0.42
 CORE_VIDEO_MIN_QUALITY = 0.50
 CORE_MIN_DET_SCORE = 0.58   # SCRFD bottom ~5% weak/occluded detections become attach-only
 CORE_MAX_BBOX_AR = 1.20     # Wide/tilted/edge-clipped face boxes (normal median=0.75, p95=1.00) become attach-only
+WEAK_ATTACH_THRESHOLD_BONUS = 0.08  # Stricter threshold for weak/tilted Stage-2 attach to prevent sink magnets
 EVENT_BURST_WINDOW_MS = 120_000  # 2 minutes
 SNN_TOP_K = 20
 SNN_COS_WEIGHT = 0.72

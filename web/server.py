@@ -724,9 +724,10 @@ def api_refresh_folders():
 
 @app.post("/api/scan/start")
 def api_scan_start(payload: Optional[ScanStartIn] = None):
-    if payload is not None:
-        conn = connect()
-        try:
+    added_items = 0
+    conn = connect()
+    try:
+        if payload is not None:
             if payload.recognizer_profile in RECOGNIZER_PROFILES:
                 set_setting(conn, "recognizer_profile", payload.recognizer_profile)
             if payload.model_mode in ("extreme", "balanced"):
@@ -735,10 +736,16 @@ def api_scan_start(payload: Optional[ScanStartIn] = None):
                 set_setting(conn, "flip_tta", payload.flip_tta)
             if payload.include_videos is not None:
                 set_setting(conn, "include_videos", payload.include_videos)
-        finally:
-            conn.close()
+        # Auto-refresh folders so newly added files/extensions are picked up before scanning
+        folder_rows = conn.execute("SELECT folder_id, path FROM folders").fetchall()
+    finally:
+        conn.close()
+    for r in folder_rows:
+        p = Path(r["path"])
+        if p.is_dir():
+            added_items += index_folder_files(int(r["folder_id"]), p)
     started = scanner.start()
-    return {"started": started, "scan": scanner.status()}
+    return {"started": started, "added_items": added_items, "scan": scanner.status()}
 
 
 @app.post("/api/scan/pause")

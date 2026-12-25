@@ -18,6 +18,7 @@ from config import (
     SNN_COS_WEIGHT,
     SNN_JACCARD_WEIGHT,
     SNN_TOP_K,
+    WEAK_ATTACH_THRESHOLD_BONUS,
     get_model_thresholds,
 )
 from db import decode_vec, delete_empty_unnamed_persons, now_ms
@@ -619,10 +620,12 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
         pool: List[ClusterFace],
         base_seeded: Dict[int, List[ClusterFace]],
         create_new_on_miss: bool,
+        threshold_override: Optional[float] = None,
     ) -> List[ClusterFace]:
         """Fast BLAS-shortlisted multi-anchor attachment (handles 10k-100k faces in <1s)."""
         if not pool:
             return []
+        attach_thresh = cfg["assign"] if threshold_override is None else float(threshold_override)
         cps = [_build_cluster_person(pid, named_map.get(pid, False), lst) for pid, lst in base_seeded.items() if lst]
         if not cps:
             return list(pool)
@@ -647,16 +650,16 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
                 # Fast shortlist: only score full multi-anchor consensus on top-20 centroid hits
                 if top_m < len(valid_cps):
                     top_idx = np.argpartition(row_s, -top_m)[-top_m:]
-                    candidates = [valid_cps[int(idx)] for idx in top_idx if float(row_s[int(idx)]) >= cfg["assign"] - 0.14]
+                    candidates = [valid_cps[int(idx)] for idx in top_idx if float(row_s[int(idx)]) >= attach_thresh - 0.14]
                 else:
-                    candidates = [valid_cps[idx] for idx in range(len(valid_cps)) if float(row_s[idx]) >= cfg["assign"] - 0.14]
+                    candidates = [valid_cps[idx] for idx in range(len(valid_cps)) if float(row_s[idx]) >= attach_thresh - 0.14]
 
                 matched = (
                     find_best_matching_person(
                         embedding=cf.embedding,
                         persons=candidates,
                         blocked_person_ids=blocked_map.get(cf.face_id, set()),
-                        threshold=cfg["assign"],
+                        threshold=attach_thresh,
                         cand_media_id=cf.media_id,
                         cand_is_video=cf.is_video,
                         cand_date_ms=cf.date_taken_ms,
@@ -690,8 +693,14 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
     if unmatched_video_cores:
         _run_graph_stage(unmatched_video_cores, seeded)
 
-    # Stage 2: Attach low-quality photo/video faces safely with margin gate
-    _attach_pool_vectorized(stage2_lowq_auto, seeded, create_new_on_miss=True)
+    # Stage 2: Attach weak/low-q/tilted/clipped faces safely with stricter threshold
+    # so broken crops never swarm around a single outlier face
+    _attach_pool_vectorized(
+        stage2_lowq_auto,
+        seeded,
+        create_new_on_miss=True,
+        threshold_override=cfg["assign"] + WEAK_ATTACH_THRESHOLD_BONUS,
+    )
 
     # Persist auto assignments in one batch
     updates: List[Tuple[int, int]] = []

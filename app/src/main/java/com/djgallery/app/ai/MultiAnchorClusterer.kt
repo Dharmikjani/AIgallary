@@ -69,6 +69,7 @@ object MultiAnchorClusteringCore {
     const val CORE_VIDEO_MIN_QUALITY = 0.50f
     const val CORE_MIN_DET_SCORE = 0.58f
     const val CORE_MAX_BBOX_AR = 1.20f
+    const val WEAK_ATTACH_THRESHOLD_BONUS = 0.08f
     const val EVENT_BURST_WINDOW_MS = 120_000L
     const val SNN_TOP_K = 20
     const val SNN_COS_WEIGHT = 0.72f
@@ -1023,16 +1024,17 @@ class FaceClusteringManager(
             }
 
             // Stage 2: Attach weak/low-q/tilted/clipped faces ONLY against frozen core clusters
-            // (unmatched weak faces stay isolated singletons so they never form mixed sink clusters)
+            // using a stricter threshold so broken crops never swarm around a single outlier face
             clusterPersons = seededByPerson.map { (pid, list) ->
                 MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, list)
             }.toMutableList()
+            val weakThreshold = cfg.assignThreshold + MultiAnchorClusteringCore.WEAK_ATTACH_THRESHOLD_BONUS
             for (cf in stage2LowQAuto.sortedByDescending { it.qualityScore }) {
                 val matchedId = MultiAnchorClusteringCore.findBestMatchingPerson(
                     embedding = cf.embedding,
                     persons = clusterPersons,
                     blockedPersonIds = constraints[cf.faceId].orEmpty(),
-                    threshold = cfg.assignThreshold,
+                    threshold = weakThreshold,
                     candMediaStoreId = cf.mediaStoreId,
                     candIsVideo = cf.isVideo,
                     candDateTakenMs = cf.dateTakenMs,
