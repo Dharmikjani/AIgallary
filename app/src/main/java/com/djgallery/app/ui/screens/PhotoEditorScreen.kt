@@ -99,9 +99,17 @@ fun PhotoEditorScreen(
         }
     }
 
-    val previewBitmap = remember(baseBitmap, rotationDeg, flipHorizontal, flipVertical, cropAspect, brightness, contrast, saturation) {
-        val src = baseBitmap ?: return@remember null
-        renderEditedBitmap(src, rotationDeg, flipHorizontal, flipVertical, cropAspect, brightness, contrast, saturation)
+    var previewBitmap by remember(media.mediaStoreId) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(baseBitmap, rotationDeg, flipHorizontal, flipVertical, cropAspect, brightness, contrast, saturation) {
+        val src = baseBitmap ?: run {
+            previewBitmap = null
+            return@LaunchedEffect
+        }
+        val rendered = withContext(Dispatchers.Default) {
+            renderEditedBitmap(src, rotationDeg, flipHorizontal, flipVertical, cropAspect, brightness, contrast, saturation)
+        }
+        previewBitmap = rendered
     }
 
     Scaffold(
@@ -287,6 +295,12 @@ private fun renderEditedBitmap(
     satMatrix.postConcat(contrastMatrix)
     val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(satMatrix) }
     canvas.drawBitmap(cropped, 0f, 0f, paint)
+    if (cropped !== transformed && cropped !== src && !cropped.isRecycled) {
+        cropped.recycle()
+    }
+    if (transformed !== src && !transformed.isRecycled) {
+        transformed.recycle()
+    }
     return output
 }
 

@@ -22,9 +22,11 @@ const state = {
       mediaHasMore: false,
       mediaLoadingMore: false,
       lastPeopleList: [],
+      selectedPersonCache: new Map(),
       mergeTargetId: null,
       isPoppingHistory: false,
       searchDebounce: null,
+      renderSeq: 0,
       peopleSort: "photos",
       showHiddenPeople: false,
       personSelectMode: false,
@@ -46,6 +48,7 @@ const state = {
         activeAlbum: state.activeAlbum,
         filterFav: state.filterFav,
         filterVid: state.filterVid,
+        filterPersonIds: [...state.filterPersonIds],
         viewerOpen: $("viewerModal").classList.contains("open"),
       };
       const cur = history.state;
@@ -56,6 +59,7 @@ const state = {
         cur.activeAlbum === snap.activeAlbum &&
         cur.filterFav === snap.filterFav &&
         cur.filterVid === snap.filterVid &&
+        JSON.stringify(cur.filterPersonIds || []) === JSON.stringify(snap.filterPersonIds) &&
         cur.viewerOpen === snap.viewerOpen
       ) {
         return;
@@ -73,11 +77,12 @@ const state = {
 
       const meta = $("scanMeta");
       if (meta) {
-        meta.textContent = scan.running
+        const base = scan.running
           ? `${scan.message} (${prog.scanned}/${prog.total}) • ${scan.photos_per_sec.toFixed(1)}/s${scan.eta_text ? " • " + scan.eta_text : ""}`
           : prog.pending > 0
             ? `Indexed ${prog.scanned} of ${prog.total} • ${prog.faces} faces • ${prog.pending} pending`
             : `All ${prog.total} items checked • ${prog.faces} faces`;
+        meta.innerHTML = `${esc(base)}${scan.last_error ? `<div class="scan-err">⚠ ${esc(scan.last_error)}</div>` : ""}`;
       }
       const fill = document.querySelector(".progress-fill");
       if (fill && prog.total > 0) {
@@ -93,6 +98,7 @@ const state = {
 
     function getViewKey() {
       if (state.tab === "people" && state.activePersonId) return `person:${state.activePersonId}`;
+      if (state.tab === "pictures" && state.filterPersonIds.length) return `pictures:together:${state.filterPersonIds.join(",")}`;
       if (state.tab === "pictures" && state.activeAlbum) return `album:${state.activeAlbum}`;
       if (state.tab === "pictures" && state.filterFav) return "pictures:fav";
       if (state.tab === "pictures" && state.filterVid) return "pictures:vid";
@@ -115,15 +121,58 @@ const state = {
     const $ = id => document.getElementById(id);
 
     async function api(url, opts = {}) {
-      const res = await fetch(url, {
-        headers: { "Content-Type": "application/json" },
-        ...opts,
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || res.statusText);
+      const timeoutMs = opts.timeoutMs ?? 30000;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const { timeoutMs: _t, ...fetchOpts } = opts;
+        const res = await fetch(url, {
+          headers: { "Content-Type": "application/json" },
+          signal: ctrl.signal,
+          ...fetchOpts,
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: res.statusText }));
+          throw new Error(err.detail || res.statusText);
+        }
+        return res.json();
+      } catch (e) {
+        if (e && e.name === "AbortError") {
+          throw new Error("Request timed out (server may be busy scanning). Please try again.");
+        }
+        throw e;
+      } finally {
+        clearTimeout(timer);
       }
-      return res.json();
+    }
+
+    async function safeAction(fn) {
+      try {
+        return await fn();
+      } catch (err) {
+        showSnackbar(`Error: ${err && err.message ? err.message : err}`);
+        return null;
+      }
+    }
+
+    function showTabLoading(root, title, subtitle) {
+      root.innerHTML = `
+        <div class="empty-card" style="padding:64px 24px">
+          <div class="spinner"></div>
+          <h3>${esc(title)}</h3>
+          <p>${esc(subtitle)}</p>
+        </div>`;
+    }
+
+    function showTabError(root, title, message) {
+      root.innerHTML = `
+        <div class="empty-card" style="padding:52px 24px">
+          <h3>${esc(title)}</h3>
+          <p>${esc(message)}</p>
+          <button class="btn btn-primary" id="retryTabBtn">↻ Retry</button>
+        </div>`;
+      const rb = $("retryTabBtn");
+      if (rb) rb.onclick = () => render();
     }
 
     function fmtDuration(ms) {
@@ -174,12 +223,14 @@ const state = {
 
     function updateMergeBar() {
       const bar = $("mergeBar");
-      if (state.tab === "people" && !state.activePersonId && state.selectedPersons.size >= 2) {
+      const show = state.tab === "people" && !state.activePersonId && state.selectedPersons.size >= 2;
+      if (show) {
         $("mergeBarText").textContent = `${state.selectedPersons.size} people selected`;
         bar.classList.add("show");
       } else {
         bar.classList.remove("show");
       }
+      document.body.classList.toggle("has-merge-bar", show);
     }
 
     async function addFolderInteractive() {
@@ -208,14 +259,32 @@ const state = {
     }
 
     async function render(preserveScroll = false) {
+      const mySeq = ++state.renderSeq;
       document.documentElement.style.setProperty("--cols", state.cols);
       document.querySelectorAll(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.tab === state.tab));
       updateMergeBar();
-      if (!state.overview) await refreshOverview();
+      const root = $("viewRoot");
+      if (!preserveScroll) {
+        const loadingLabels = {
+          pictures: ["Loading pictures...", "Fetching timeline items from local library."],
+          people: ["Loading people...", "Reading face clusters from local database."],
+          albums: ["Loading albums...", "Preparing folder summaries."],
+          cleanup: ["Scanning for near-duplicates...", "Comparing 64-bit dHash fingerprints across indexed photos (may take a moment while a scan is running)."],
+          settings: ["Loading settings...", "Reading engine configuration."],
+        };
+        const [lt, ls] = loadingLabels[state.tab] || ["Loading...", ""];
+        showTabLoading(root, lt, ls);
+      }
+      try {
+        if (!state.overview) await refreshOverview();
+        if (mySeq !== state.renderSeq) return;
+      } catch (err) {
+        if (mySeq === state.renderSeq) showTabError(root, "Could not reach local server", err.message);
+        return;
+      }
       const s = state.overview.settings;
       const prog = state.overview.progress;
       const scan = state.overview.scan;
-      const root = $("viewRoot");
       const viewKey = getViewKey();
       const savedBeforeRender = preserveScroll ? root.scrollTop : (state.scrollPositions[viewKey] ?? 0);
       if (viewKey !== state.lastViewKey) {
@@ -232,7 +301,14 @@ const state = {
         if (state.filterPersonIds.length) params.set("person_ids", state.filterPersonIds.join(","));
         if (s.hide_clutter_timeline) params.set("hide_clutter", "true");
         if (state.search.trim()) params.set("q", state.search.trim());
-        const page = await api(`/api/media?${params}`);
+        let page;
+        try {
+          page = await api(`/api/media?${params}`);
+        } catch (err) {
+          if (mySeq === state.renderSeq) showTabError(root, "Could not load pictures", err.message);
+          return;
+        }
+        if (mySeq !== state.renderSeq) return;
         state.mediaItems = page.items;
         state.mediaTotal = page.total;
         state.mediaHasMore = page.has_more;
@@ -334,8 +410,21 @@ const state = {
           }
         };
 
+        const renderTileHtml = m => `
+          <div class="tile" data-open="${m.media_id}">
+            <img loading="lazy" src="/thumb/${m.media_id}" alt="${esc(m.file_name)}"/>
+            ${m.is_favorite ? `<span class="tile-fav">♥</span>` : ""}
+            ${m.is_video ? `<span class="tile-badge">▶ ${fmtDuration(m.duration_ms)}</span>` : (m.face_count ? `<span class="tile-badge">${m.face_count}</span>` : "")}
+          </div>`;
+
+        const bindTileClicks = container => {
+          container.querySelectorAll("[data-open]").forEach(el => {
+            el.onclick = () => openViewer(state.mediaItems, +el.dataset.open);
+          });
+        };
+
         async function loadMoreMedia() {
-          if (state.mediaLoadingMore || !state.mediaHasMore) return;
+          if (state.mediaLoadingMore || !state.mediaHasMore || mySeq !== state.renderSeq) return;
           state.mediaLoadingMore = true;
           const b = $("loadMoreBtn");
           if (b) b.textContent = "Loading...";
@@ -348,13 +437,60 @@ const state = {
             if (s.hide_clutter_timeline) p2.set("hide_clutter", "true");
             if (state.search.trim()) p2.set("q", state.search.trim());
             const next = await api(`/api/media?${p2}`);
-            const keepY = root.scrollTop;
+            if (mySeq !== state.renderSeq) return;
             state.mediaItems = state.mediaItems.concat(next.items);
             state.mediaTotal = next.total;
             state.mediaHasMore = next.has_more;
-            root.innerHTML = renderMediaGridHtml();
-            bindMediaEvents();
-            root.scrollTop = keepY;
+
+            // Append ONLY newly loaded items instead of destroying & flickering existing DOM/images!
+            const sentinel = $("loadMoreWrap");
+            const sub = root.querySelector(".page-sub");
+            if (sub) sub.textContent = `Showing ${state.mediaItems.length} of ${state.mediaTotal} items • ${prog.faces} faces detected offline`;
+
+            const newGroups = new Map();
+            for (const m of next.items) {
+              if (!newGroups.has(m.date_label)) newGroups.set(m.date_label, []);
+              newGroups.get(m.date_label).push(m);
+            }
+            const frag = document.createDocumentFragment();
+            for (const [date, list] of newGroups.entries()) {
+              const anchorId = `grp-${date.replace(/[^a-zA-Z0-9]/g, "-")}`;
+              const existingHeader = document.getElementById(anchorId);
+              if (existingHeader && existingHeader.nextElementSibling && existingHeader.nextElementSibling.classList.contains("media-grid")) {
+                const grid = existingHeader.nextElementSibling;
+                const tmp = document.createElement("div");
+                tmp.innerHTML = list.map(renderTileHtml).join("");
+                bindTileClicks(tmp);
+                while (tmp.firstChild) grid.appendChild(tmp.firstChild);
+                const cntEl = existingHeader.querySelector("span:last-child");
+                if (cntEl) cntEl.textContent = String(grid.children.length);
+              } else {
+                const hdr = document.createElement("div");
+                hdr.className = "date-header";
+                hdr.id = anchorId;
+                hdr.innerHTML = `<span>${esc(date)}</span><span>${list.length}</span>`;
+                const grid = document.createElement("div");
+                grid.className = "media-grid";
+                grid.innerHTML = list.map(renderTileHtml).join("");
+                bindTileClicks(grid);
+                frag.appendChild(hdr);
+                frag.appendChild(grid);
+              }
+            }
+            if (sentinel && sentinel.parentNode === root) {
+              root.insertBefore(frag, sentinel);
+              if (state.mediaHasMore) {
+                const btn = $("loadMoreBtn");
+                if (btn) btn.textContent = `Load more (${state.mediaTotal - state.mediaItems.length} remaining)`;
+              } else {
+                if (mediaObserver) mediaObserver.disconnect();
+                sentinel.remove();
+              }
+            }
+          } catch (err) {
+            showSnackbar(`Error loading more: ${err.message}`);
+            const btn = $("loadMoreBtn");
+            if (btn) btn.textContent = `Retry load (${state.mediaTotal - state.mediaItems.length} remaining)`;
           } finally {
             state.mediaLoadingMore = false;
           }
@@ -443,14 +579,14 @@ const state = {
             showSnackbar(r.is_hidden ? "Person hidden" : "Person unhidden");
             render(true);
           };
-          if ($("bulkCoverBtn")) $("bulkCoverBtn").onclick = async () => {
+          if ($("bulkCoverBtn")) $("bulkCoverBtn").onclick = () => safeAction(async () => {
             const fid = [...state.selectedPersonFaces][0];
             await api(`/api/people/${p.person_id}/cover`, { method: "POST", body: JSON.stringify({ face_id: fid }) });
             showSnackbar("Updated cover photo");
             state.personSelectMode = false; state.selectedPersonFaces.clear();
             await refreshOverview(); render(true);
-          };
-          if ($("bulkSplitBtn")) $("bulkSplitBtn").onclick = async () => {
+          });
+          if ($("bulkSplitBtn")) $("bulkSplitBtn").onclick = () => safeAction(async () => {
             const nm = prompt("Optional name for new person:", "");
             if (nm === null) return;
             const fids = [...state.selectedPersonFaces];
@@ -458,27 +594,27 @@ const state = {
             showSnackbar(`Split ${res.count} faces into new person`);
             state.personSelectMode = false; state.selectedPersonFaces.clear();
             await refreshOverview(); render(true);
-          };
-          if ($("bulkRejectBtn")) $("bulkRejectBtn").onclick = async () => {
+          });
+          if ($("bulkRejectBtn")) $("bulkRejectBtn").onclick = () => safeAction(async () => {
             const fids = [...state.selectedPersonFaces];
             const res = await api("/api/faces/reject", { method: "POST", body: JSON.stringify({ face_ids: fids, person_id: p.person_id, suggest_similar: true }) });
             state.personSelectMode = false; state.selectedPersonFaces.clear();
-            showSnackbar(`Removed ${fids.length} photos from this person`, async () => {
+            showSnackbar(`Removed ${fids.length} photos from this person`, () => safeAction(async () => {
               await api("/api/faces/undo", { method: "POST", body: JSON.stringify({ snapshot: res.undo_snapshot }) });
               render(true);
-            });
+            }));
             if (res.similar_wrong_faces && res.similar_wrong_faces.length) {
               openSimilarDialog(p.person_id, p.name || "this person", res.similar_wrong_faces);
             }
             await refreshOverview(); render(true);
-          };
-          if ($("bulkIgnoreBtn")) $("bulkIgnoreBtn").onclick = async () => {
+          });
+          if ($("bulkIgnoreBtn")) $("bulkIgnoreBtn").onclick = () => safeAction(async () => {
             const fids = [...state.selectedPersonFaces];
             await api("/api/faces/ignore", { method: "POST", body: JSON.stringify({ face_ids: fids }) });
             showSnackbar(`Ignored ${fids.length} face box${fids.length === 1 ? "" : "es"}`);
             state.personSelectMode = false; state.selectedPersonFaces.clear();
             await refreshOverview(); render(true);
-          };
+          });
           root.querySelectorAll("[data-reject]").forEach(btn => {
             btn.onclick = async e => {
               e.stopPropagation();
@@ -518,8 +654,16 @@ const state = {
           sort: state.peopleSort,
         });
         if (state.search.trim()) params.set("q", state.search.trim());
-        const people = await api(`/api/people?${params}`);
+        let people;
+        try {
+          people = await api(`/api/people?${params}`);
+        } catch (err) {
+          if (mySeq === state.renderSeq) showTabError(root, "Could not load people", err.message);
+          return;
+        }
+        if (mySeq !== state.renderSeq) return;
         state.lastPeopleList = people;
+        for (const p of people) state.selectedPersonCache.set(p.person_id, p);
         const pct = prog.total > 0 ? Math.round((prog.scanned / prog.total) * 100) : 0;
         const statusLine = scan.running
           ? `${scan.message} (${prog.scanned}/${prog.total}) • ${scan.photos_per_sec.toFixed(1)}/s${scan.eta_text ? " • " + scan.eta_text : ""}`
@@ -577,7 +721,7 @@ const state = {
           ` : `<div class="empty-card"><p>No face groups yet. Add a folder and click <strong>Scan</strong>.</p></div>`}
         `;
         $("cardScanBtn").onclick = toggleScan;
-        $("reclusterBtn").onclick = async () => { await api("/api/recluster", { method: "POST" }); showSnackbar("Re-clustered people"); render(); };
+        $("reclusterBtn").onclick = () => safeAction(async () => { await api("/api/recluster", { method: "POST" }); showSnackbar("Re-clustered people"); render(); });
         $("hideSingleBtn").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ hide_single: !s.hide_single }) }); await refreshOverview(); render(); };
         $("showHiddenBtn").onclick = () => { state.showHiddenPeople = !state.showHiddenPeople; render(true); };
         root.querySelectorAll("[data-psort]").forEach(el => el.onclick = () => { state.peopleSort = el.dataset.psort; render(true); });
@@ -625,7 +769,14 @@ const state = {
       }
 
       else if (state.tab === "albums") {
-        const data = await api("/api/albums");
+        let data;
+        try {
+          data = await api("/api/albums");
+        } catch (err) {
+          if (mySeq === state.renderSeq) showTabError(root, "Could not load albums", err.message);
+          return;
+        }
+        if (mySeq !== state.renderSeq) return;
         $("badge-albums").textContent = data.albums.length;
         root.innerHTML = `
           <div class="page-header"><div><div class="page-title">Albums</div><div class="page-sub">${data.albums.length} folders indexed in-place</div></div></div>
@@ -651,9 +802,16 @@ const state = {
       }
 
       else if (state.tab === "cleanup") {
-        const data = await api("/api/cleanup");
+        let data;
+        try {
+          data = await api("/api/cleanup", { timeoutMs: 45000 });
+        } catch (err) {
+          if (mySeq === state.renderSeq) showTabError(root, "Smart Cleanup unavailable right now", err.message);
+          return;
+        }
+        if (mySeq !== state.renderSeq) return;
         root.innerHTML = `
-          <div class="page-header"><div><div class="page-title">Smart Cleanup</div><div class="page-sub">${data.groups.length} near-duplicate groups found by 64-bit dHash • Moves safely to Windows Recycle Bin</div></div></div>
+          <div class="page-header"><div><div class="page-title">Smart Cleanup</div><div class="page-sub">${data.groups.length} near-duplicate groups verified by dHash + visual color check • Moves safely to Windows Recycle Bin</div></div></div>
           ${data.groups.length ? data.groups.map((g, i) => `
             <div class="dup-group">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
@@ -753,7 +911,7 @@ const state = {
         };
         $("settingsAddBtn").onclick = addFolderInteractive;
         $("refreshFoldersBtn").onclick = async () => { const r = await api("/api/folders/refresh", { method: "POST" }); showSnackbar(`Found ${r.added_items} new items`); await refreshOverview(); render(); };
-        $("rescanAllBtn").onclick = async () => { await api("/api/scan/rescan", { method: "POST" }); showSnackbar("Full rescan started"); state.tab = "people"; await refreshOverview(); render(); };
+        $("rescanAllBtn").onclick = () => safeAction(async () => { await api("/api/scan/rescan", { method: "POST" }); showSnackbar("Full rescan started"); state.tab = "people"; await refreshOverview(); render(); });
         $("swVid").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ include_videos: !s.include_videos }) }); await refreshOverview(); render(); };
         $("swClut").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ skip_clutter: !s.skip_clutter }) }); await refreshOverview(); render(); };
         root.querySelectorAll("[data-rm-folder]").forEach(btn => btn.onclick = async () => {
@@ -922,14 +1080,25 @@ const state = {
     // Events
     document.querySelectorAll(".nav-item").forEach(el => el.onclick = () => {
       saveScrollPosition();
-      state.tab = el.dataset.tab; state.activePersonId = null; state.activeAlbum = null; state.filterFav = false; state.filterVid = false; state.filterPersonIds = [];
+      state.tab = el.dataset.tab;
+      state.activePersonId = null;
+      state.activeAlbum = null;
+      state.filterFav = false;
+      state.filterVid = false;
+      state.filterPersonIds = [];
+      state.selectedPersons.clear();
+      state.personSelectMode = false;
+      state.selectedPersonFaces.clear();
+      state.selectedPersonMedia.clear();
       pushNavState();
       render();
     });
     $("globalSearch").oninput = e => {
       state.search = e.target.value;
       clearTimeout(state.searchDebounce);
-      state.searchDebounce = setTimeout(() => render(), 250);
+      if (state.tab === "pictures" || (state.tab === "people" && !state.activePersonId)) {
+        state.searchDebounce = setTimeout(() => render(), 250);
+      }
     };
     $("addFolderTopBtn").onclick = addFolderInteractive;
     $("topScanBtn").onclick = toggleScan;
@@ -951,13 +1120,13 @@ const state = {
     $("viewerPrev").onclick = () => { if (state.viewerIdx > 0) { state.viewerIdx--; renderViewer(); } };
     $("viewerNext").onclick = () => { if (state.viewerIdx < state.viewerList.length - 1) { state.viewerIdx++; renderViewer(); } };
     $("dismissSimilarBtn").onclick = () => $("similarDialog").classList.remove("open");
-    $("confirmSimilarBtn").onclick = async () => {
+    $("confirmSimilarBtn").onclick = () => safeAction(async () => {
       $("similarDialog").classList.remove("open");
       const pl = state.similarPayload; if (!pl || !pl.selected.size) return;
       await api("/api/faces/reject", { method: "POST", body: JSON.stringify({ face_ids: [...pl.selected], person_id: pl.personId, suggest_similar: false }) });
       showSnackbar(`Removed ${pl.selected.size} similar wrong faces`);
       await refreshOverview(); render();
-    };
+    });
     $("cancelMergeBtn").onclick = () => { state.selectedPersons.clear(); render(true); };
     $("showTogetherBtn").onclick = () => {
       const ids = [...state.selectedPersons];
@@ -975,7 +1144,7 @@ const state = {
     };
     $("doMergeBtn").onclick = () => {
       const ids = [...state.selectedPersons];
-      const chosen = state.lastPeopleList.filter(p => ids.includes(p.person_id));
+      const chosen = ids.map(id => state.lastPeopleList.find(p => p.person_id === id) || state.selectedPersonCache.get(id)).filter(Boolean);
       const defaultTarget = chosen.find(p => p.name) || chosen[0];
       state.mergeTargetId = defaultTarget ? defaultTarget.person_id : ids[0];
       const renderMergeChoices = () => {
@@ -997,18 +1166,18 @@ const state = {
       $("mergeTargetDialog").classList.add("open");
     };
     $("cancelMergeTargetBtn").onclick = () => $("mergeTargetDialog").classList.remove("open");
-    $("confirmMergeTargetBtn").onclick = async () => {
+    $("confirmMergeTargetBtn").onclick = () => safeAction(async () => {
       $("mergeTargetDialog").classList.remove("open");
       const ids = [...state.selectedPersons];
       const targetId = state.mergeTargetId ?? ids[0];
-      const targetPerson = state.lastPeopleList.find(p => p.person_id === targetId);
+      const targetPerson = state.lastPeopleList.find(p => p.person_id === targetId) || state.selectedPersonCache.get(targetId);
       const sources = ids.filter(id => id !== targetId);
       const res = await api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: sources, target_id: targetId }) });
       state.selectedPersons.clear();
       const tName = targetPerson?.name || "selected person";
       showSnackbar(`Merged ${res.merged_count} into "${tName}"${res.auto_pulled_count ? ` (+${res.auto_pulled_count} auto-pulled)` : ""}`);
       await refreshOverview(); render(true);
-    };
+    });
 
     window.addEventListener("popstate", e => {
       const snap = e.state;
@@ -1025,6 +1194,7 @@ const state = {
         state.activeAlbum = snap.activeAlbum ?? null;
         state.filterFav = Boolean(snap.filterFav);
         state.filterVid = Boolean(snap.filterVid);
+        state.filterPersonIds = Array.isArray(snap.filterPersonIds) ? snap.filterPersonIds : [];
         render();
       } finally {
         state.isPoppingHistory = false;
@@ -1043,6 +1213,9 @@ const state = {
       if (!f || !f.person_id) return;
       $("viewerModal").classList.remove("open");
       saveScrollPosition();
+      state.personSelectMode = false;
+      state.selectedPersonFaces.clear();
+      state.selectedPersonMedia.clear();
       state.activePersonId = f.person_id;
       state.tab = "people";
       pushNavState();
@@ -1054,7 +1227,7 @@ const state = {
       await api(`/api/people/${f.person_id}/cover`, { method: "POST", body: JSON.stringify({ face_id: f.face_id }) });
       showSnackbar("Updated cover photo");
     };
-    $("faReassignBtn").onclick = async () => {
+    $("faReassignBtn").onclick = () => safeAction(async () => {
       const f = state.activeFaceAction; $("faceActionDialog").classList.remove("open");
       if (!f) return;
       const nm = prompt("Move face to new person name (leave blank for Unnamed):");
@@ -1062,8 +1235,8 @@ const state = {
       await api("/api/faces/reassign", { method: "POST", body: JSON.stringify({ face_id: f.face_id, previous_person_id: f.person_id, new_name: nm }) });
       showSnackbar(`Moved face to "${nm.trim() || "Unnamed"}"`);
       await refreshOverview(); await renderViewer();
-    };
-    $("faSplitBtn").onclick = async () => {
+    });
+    $("faSplitBtn").onclick = () => safeAction(async () => {
       const f = state.activeFaceAction; $("faceActionDialog").classList.remove("open");
       if (!f) return;
       const nm = prompt("Split face into new person name (leave blank for Unnamed):");
@@ -1071,24 +1244,24 @@ const state = {
       await api("/api/faces/split", { method: "POST", body: JSON.stringify({ face_ids: [f.face_id], old_person_id: f.person_id, new_name: nm }) });
       showSnackbar(`Split face into "${nm.trim() || "Unnamed"}"`);
       await refreshOverview(); await renderViewer();
-    };
-    $("faRejectBtn").onclick = async () => {
+    });
+    $("faRejectBtn").onclick = () => safeAction(async () => {
       const f = state.activeFaceAction; $("faceActionDialog").classList.remove("open");
       if (!f || !f.person_id) return;
       const res = await api("/api/faces/reject", { method: "POST", body: JSON.stringify({ face_ids: [f.face_id], person_id: f.person_id, suggest_similar: true }) });
-      showSnackbar("Removed & blocked from this person", async () => {
+      showSnackbar("Removed & blocked from this person", () => safeAction(async () => {
         await api("/api/faces/undo", { method: "POST", body: JSON.stringify({ snapshot: res.undo_snapshot }) });
         await renderViewer();
-      });
+      }));
       await refreshOverview(); await renderViewer();
-    };
-    $("faIgnoreBtn").onclick = async () => {
+    });
+    $("faIgnoreBtn").onclick = () => safeAction(async () => {
       const f = state.activeFaceAction; $("faceActionDialog").classList.remove("open");
       if (!f) return;
       await api("/api/faces/ignore", { method: "POST", body: JSON.stringify({ face_ids: [f.face_id] }) });
       showSnackbar("Ignored face box");
       await refreshOverview(); await renderViewer();
-    };
+    });
     $("closeSingleReviewBtn").onclick = () => $("singleReviewDialog").classList.remove("open");
     $("closeSamePhotoBtn").onclick = () => $("samePhotoDialog").classList.remove("open");
     $("closePairReviewBtn").onclick = () => $("pairReviewDialog").classList.remove("open");
@@ -1124,8 +1297,10 @@ const state = {
       listEl.querySelectorAll("[data-sp-open]").forEach(el => {
         el.onclick = () => {
           const mid = +el.dataset.spOpen;
+          const it = items.find(x => x.media_id === mid);
+          const dateLabel = it && it.date_taken_ms ? new Date(it.date_taken_ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
           $("samePhotoDialog").classList.remove("open");
-          openViewer([{ media_id: mid, file_name: "", is_video: 0 }], mid);
+          openViewer([{ media_id: mid, file_name: it ? it.file_name : "", date_label: dateLabel, album_name: it ? it.person_name : "", path: "", is_video: 0 }], mid);
         };
       });
       listEl.querySelectorAll("[data-sp-confirm]").forEach(btn => {
@@ -1179,19 +1354,19 @@ const state = {
           <button class="btn" id="prSkipBtn">Skip</button>
         </div>
       `;
-      $("prYesBtn").onclick = async () => {
+      $("prYesBtn").onclick = () => safeAction(async () => {
         const res = await api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [p.person_b], target_id: p.person_a }) });
         showSnackbar(`Merged! (+${res.auto_pulled_count || 0} pulled)`);
         pairReviewIdx++;
         renderCurrentPair();
         await refreshOverview();
-      };
-      $("prNoBtn").onclick = async () => {
+      });
+      $("prNoBtn").onclick = () => safeAction(async () => {
         await api("/api/people/pair-reject", { method: "POST", body: JSON.stringify({ person_a: p.person_a, person_b: p.person_b }) });
         showSnackbar("Marked as different people");
         pairReviewIdx++;
         renderCurrentPair();
-      };
+      });
       $("prSkipBtn").onclick = () => {
         pairReviewIdx++;
         renderCurrentPair();
@@ -1233,17 +1408,37 @@ const state = {
       });
       window.addEventListener("mousemove", e => {
         if (!dragging) return;
-        state.viewerPanX = e.clientX - startX;
-        state.viewerPanY = e.clientY - startY;
+        const stage = inner.parentElement;
+        const maxPanX = stage ? Math.max(0, (inner.offsetWidth * state.viewerZoom - stage.clientWidth) * 0.5 + 80) : 600;
+        const maxPanY = stage ? Math.max(0, (inner.offsetHeight * state.viewerZoom - stage.clientHeight) * 0.5 + 80) : 600;
+        state.viewerPanX = Math.max(-maxPanX, Math.min(maxPanX, e.clientX - startX));
+        state.viewerPanY = Math.max(-maxPanY, Math.min(maxPanY, e.clientY - startY));
         applyViewerTransform();
       });
-      window.addEventListener("mouseup", () => {
+      const endDrag = () => {
         dragging = false;
         inner.classList.remove("dragging");
-      });
+      };
+      window.addEventListener("mouseup", endDrag);
+      window.addEventListener("blur", endDrag);
     })();
 
+    // Close any dialog by clicking on its backdrop
+    document.querySelectorAll(".dialog-backdrop").forEach(bd => {
+      bd.addEventListener("click", e => {
+        if (e.target === bd) bd.classList.remove("open");
+      });
+    });
+
     window.addEventListener("keydown", e => {
+      const tag = (document.activeElement && document.activeElement.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const openDialogs = [...document.querySelectorAll(".dialog-backdrop.open")];
+      if (e.key === "Escape" && openDialogs.length) {
+        openDialogs[openDialogs.length - 1].classList.remove("open");
+        return;
+      }
+      if (openDialogs.length) return;
       if (!$("viewerModal").classList.contains("open")) return;
       if (e.key === "Escape") { $("viewerModal").classList.remove("open"); pushNavState(); }
       if (e.key === "ArrowLeft" && state.viewerIdx > 0) { state.viewerIdx--; renderViewer(); }
@@ -1256,18 +1451,80 @@ const state = {
       }
     });
 
-    // Flicker-free live polling while scan is running
-    setInterval(async () => {
-      try {
-        const wasRunning = state.overview?.scan?.running;
-        await refreshOverview();
-        if (state.overview.scan.running) {
-          updateLiveScanUI();
-        } else if (wasRunning) {
-          render(true);
+    // Non-overlapping live polling (fast while scanning, relaxed when idle, paused when tab hidden)
+    let pollingOverview = false;
+    async function pollScanLoop() {
+      let nextDelay = 15000;
+      if (!document.hidden && !pollingOverview) {
+        pollingOverview = true;
+        try {
+          const wasRunning = state.overview?.scan?.running;
+          await refreshOverview();
+          if (state.overview.scan.running) {
+            updateLiveScanUI();
+            nextDelay = 2500;
+          } else if (wasRunning) {
+            render(true);
+            nextDelay = 5000;
+          }
+        } catch {
+          nextDelay = 8000;
+        } finally {
+          pollingOverview = false;
         }
-      } catch {}
-    }, 1500);
+      } else if (document.hidden) {
+        nextDelay = 5000;
+      }
+      setTimeout(pollScanLoop, nextDelay);
+    }
+    setTimeout(pollScanLoop, 2500);
 
-    history.replaceState({ tab: state.tab, activePersonId: null, activeAlbum: null, filterFav: false, filterVid: false, viewerOpen: false }, "");
+    // Sideways laptop rotate mode: "0" -> "-90" (head left) -> "90" (head right) -> "0"
+    let rotateMode = localStorage.getItem("dj_rotate_mode") || "0";
+    function applyRotateMode(mode) {
+      rotateMode = (mode === "-90" || mode === "90") ? mode : "0";
+      document.documentElement.classList.toggle("rotate-ccw", rotateMode === "-90");
+      document.documentElement.classList.toggle("rotate-cw", rotateMode === "90");
+      document.body.classList.toggle("rotate-ccw", rotateMode === "-90");
+      document.body.classList.toggle("rotate-cw", rotateMode === "90");
+      const label = rotateMode === "-90" ? "↺ -90°" : rotateMode === "90" ? "↻ +90°" : "↻ 0°";
+      const topBtn = $("rotateModeBtn");
+      const vBtn = $("viewerRotateBtn");
+      if (topBtn) {
+        topBtn.textContent = label;
+        topBtn.classList.toggle("rotate-active", rotateMode !== "0");
+      }
+      if (vBtn) vBtn.textContent = label;
+    }
+    function cycleRotateMode() {
+      const next = rotateMode === "0" ? "-90" : rotateMode === "-90" ? "90" : "0";
+      localStorage.setItem("dj_rotate_mode", next);
+      applyRotateMode(next);
+      showSnackbar(
+        next === "-90" ? "Rotated -90° (head left)" :
+        next === "90" ? "Rotated +90° (head right)" : "Rotation reset (0°)"
+      );
+    }
+    if ($("rotateModeBtn")) $("rotateModeBtn").onclick = cycleRotateMode;
+    if ($("viewerRotateBtn")) $("viewerRotateBtn").onclick = cycleRotateMode;
+    applyRotateMode(rotateMode);
+
+    function syncFullscreenUI() {
+      const isFs = !!document.fullscreenElement;
+      document.body.classList.toggle("viewer-fullscreen", isFs);
+      const fsBtn = $("viewerFullscreenBtn");
+      if (fsBtn) fsBtn.textContent = isFs ? "✕ Exit Full" : "⛶ Fullscreen";
+    }
+    if ($("viewerFullscreenBtn")) {
+      $("viewerFullscreenBtn").onclick = () => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      };
+    }
+    document.addEventListener("fullscreenchange", syncFullscreenUI);
+
+    history.replaceState({ tab: state.tab, activePersonId: null, activeAlbum: null, filterFav: false, filterVid: false, filterPersonIds: [], viewerOpen: false }, "");
     refreshOverview().then(render);

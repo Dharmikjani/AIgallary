@@ -25,8 +25,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.filled.Check
@@ -51,6 +53,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -126,6 +129,8 @@ fun PeopleScreen(
     onRejectSmartPair: (Long, Long) -> Unit = { _, _ -> }
 ) {
     var selectedPersonIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var selectedPersonCache by remember { mutableStateOf<Map<Long, PersonSummaryRow>>(emptyMap()) }
+    var showMergeTargetDialog by remember { mutableStateOf(false) }
     var showUnreviewedSheet by remember { mutableStateOf(false) }
     var showScanSetupDialog by remember { mutableStateOf(false) }
     var showSamePhotoSheet by remember { mutableStateOf(false) }
@@ -144,26 +149,16 @@ fun PeopleScreen(
                         containerColor = MaterialTheme.colorScheme.surface
                     ),
                     navigationIcon = {
-                        IconButton(onClick = { selectedPersonIds = emptySet() }) {
+                        IconButton(
+                            onClick = {
+                                selectedPersonIds = emptySet()
+                                selectedPersonCache = emptyMap()
+                            }
+                        ) {
                             Icon(Icons.Filled.Close, contentDescription = "Cancel merge")
                         }
                     },
-                    title = { Text("${selectedPersonIds.size} selected to merge") },
-                    actions = {
-                        if (selectedPersonIds.size >= 2) {
-                            IconButton(
-                                onClick = {
-                                    val chosen = people.filter { it.personId in selectedPersonIds }
-                                    val target = chosen.firstOrNull { it.name != null } ?: chosen.first()
-                                    val sources = chosen.map { it.personId }.filter { it != target.personId }
-                                    onMergePeople(sources, target.personId)
-                                    selectedPersonIds = emptySet()
-                                }
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = "Merge selected")
-                            }
-                        }
-                    }
+                    title = { Text("${selectedPersonIds.size} selected") }
                 )
             } else {
                 TopAppBar(
@@ -200,7 +195,7 @@ fun PeopleScreen(
         ) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = if (mergeMode) 76.dp else 16.dp),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = if (mergeMode) 92.dp else 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize()
@@ -291,16 +286,21 @@ fun PeopleScreen(
                             selected = person.personId in selectedPersonIds,
                             onClick = {
                                 if (mergeMode) {
-                                    selectedPersonIds = if (person.personId in selectedPersonIds) {
-                                        selectedPersonIds - person.personId
+                                    if (person.personId in selectedPersonIds) {
+                                        selectedPersonIds = selectedPersonIds - person.personId
+                                        selectedPersonCache = selectedPersonCache - person.personId
                                     } else {
-                                        selectedPersonIds + person.personId
+                                        selectedPersonIds = selectedPersonIds + person.personId
+                                        selectedPersonCache = selectedPersonCache + (person.personId to person)
                                     }
                                 } else {
                                     onPersonClick(person)
                                 }
                             },
-                            onLongClick = { selectedPersonIds = selectedPersonIds + person.personId }
+                            onLongClick = {
+                                selectedPersonIds = selectedPersonIds + person.personId
+                                selectedPersonCache = selectedPersonCache + (person.personId to person)
+                            }
                         )
                     }
                 }
@@ -330,6 +330,7 @@ fun PeopleScreen(
                             onClick = {
                                 val ids = selectedPersonIds.toList()
                                 selectedPersonIds = emptySet()
+                                selectedPersonCache = emptyMap()
                                 onShowTogether(ids)
                             }
                         ) {
@@ -337,11 +338,11 @@ fun PeopleScreen(
                         }
                         TextButton(
                             onClick = {
-                                val chosen = people.filter { it.personId in selectedPersonIds }
-                                val target = chosen.firstOrNull { it.name != null } ?: chosen.first()
-                                val sources = chosen.map { it.personId }.filter { it != target.personId }
-                                onMergePeople(sources, target.personId)
-                                selectedPersonIds = emptySet()
+                                val liveById = people.associateBy { it.personId }
+                                selectedPersonCache = selectedPersonIds.mapNotNull { id ->
+                                    (liveById[id] ?: selectedPersonCache[id])?.let { id to it }
+                                }.toMap()
+                                showMergeTargetDialog = true
                             }
                         ) {
                             Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null, tint = Color.White)
@@ -351,6 +352,27 @@ fun PeopleScreen(
                     }
                 }
             }
+        }
+    }
+
+    if (showMergeTargetDialog) {
+        val chosen = selectedPersonIds.mapNotNull { id ->
+            people.firstOrNull { it.personId == id } ?: selectedPersonCache[id]
+        }
+        if (chosen.size >= 2) {
+            MergeTargetDialog(
+                candidates = chosen,
+                onDismiss = { showMergeTargetDialog = false },
+                onConfirm = { targetId ->
+                    val sources = chosen.map { it.personId }.filter { it != targetId }
+                    showMergeTargetDialog = false
+                    selectedPersonIds = emptySet()
+                    selectedPersonCache = emptyMap()
+                    onMergePeople(sources, targetId)
+                }
+            )
+        } else {
+            showMergeTargetDialog = false
         }
     }
 
@@ -985,6 +1007,117 @@ private fun ScanSetupDialog(
                 Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("Start Scan")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun MergeTargetDialog(
+    candidates: List<PersonSummaryRow>,
+    onDismiss: () -> Unit,
+    onConfirm: (Long) -> Unit
+) {
+    val defaultId = remember(candidates) {
+        (candidates.firstOrNull { it.name != null } ?: candidates.first()).personId
+    }
+    var selectedTargetId by remember(candidates) { mutableStateOf(defaultId) }
+    val context = LocalContext.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Keep which person?") },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = "Choose which profile name & cover to keep. All other selected groups will merge into it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                candidates.forEach { person ->
+                    val isSelected = person.personId == selectedTargetId
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        tonalElevation = if (isSelected) 4.dp else 0.dp,
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedTargetId = person.personId }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            RadioButton(
+                                selected = isSelected,
+                                onClick = { selectedTargetId = person.personId }
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surface)
+                            ) {
+                                if (person.coverUri != null) {
+                                    val crop = remember(
+                                        person.coverUri,
+                                        person.coverLeftNorm,
+                                        person.coverTopNorm,
+                                        person.coverRightNorm,
+                                        person.coverBottomNorm
+                                    ) {
+                                        val l = person.coverLeftNorm
+                                        val t = person.coverTopNorm
+                                        val r = person.coverRightNorm
+                                        val b = person.coverBottomNorm
+                                        if (l != null && t != null && r != null && b != null) {
+                                            listOf(FaceCropTransformation(l, t, r, b))
+                                        } else emptyList()
+                                    }
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(person.coverUri)
+                                            .size(160)
+                                            .transformations(crop)
+                                            .build(),
+                                        contentDescription = person.name ?: "Person",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = person.name ?: "Unnamed #${person.personId}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${person.photoCount} photos",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(selectedTargetId) }) {
+                Text("Merge into selected")
             }
         },
         dismissButton = {

@@ -1,10 +1,12 @@
 import mimetypes
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional
@@ -243,10 +245,8 @@ class ScanController:
             start_t = time.monotonic()
             total_new_faces = 0
             processed = 0
-
-            while not self._stop_event.is_set():
-                s = get_settings(conn)
-                pending_count = conn.execute(
+            pending_total = int(
+                conn.execute(
                     """
                     SELECT COUNT(*) FROM media_items
                     WHERE face_scan_status = 0
@@ -254,250 +254,359 @@ class ScanController:
                     """,
                     (model_ver,),
                 ).fetchone()[0]
-                if pending_count == 0:
-                    break
+            )
+            bulk_scan_mode = pending_total > 200
 
-                batch = conn.execute(
-                    """
-                    SELECT * FROM media_items
-                    WHERE face_scan_status = 0
-                       OR (face_scan_status = 1 AND face_scan_model_version != ?)
-                    ORDER BY date_taken_ms DESC
-                    LIMIT 12
-                    """,
-                    (model_ver,),
-                ).fetchall()
-                if not batch:
-                    break
+            def _prep_still(item_path: str):
+                """CPU/IO prep executed on prefetch worker threads to overlap with ONNX inference."""
+                img = load_image_bgr(item_path, max_dim=1024)
+                if img is None:
+                    return None
+                h_i, w_i = img.shape[:2]
+                target = 360
+                if max(w_i, h_i) > target:
+                    sc = target / float(max(w_i, h_i))
+                    thumb = cv2.resize(
+                        img,
+                        (max(1, int(round(w_i * sc))), max(1, int(round(h_i * sc)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                else:
+                    thumb = img
+                return img, thumb, compute_dhash(img), compute_sharpness(img), w_i, h_i
 
-                with self._lock:
-                    self.phase = "scanning"
-                    self.total = processed + pending_count
+            def _write_jpeg(out_path: str, img_arr, quality: int) -> None:
+                try:
+                    cv2.imwrite(out_path, img_arr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+                except Exception:
+                    pass
 
-                batch_new_ids: List[int] = []
-                for batch_idx, row in enumerate(batch):
-                    if self._stop_event.is_set():
+            def _copy_file(src_p: str, dst_p: str) -> None:
+                try:
+                    if os.path.isfile(src_p):
+                        shutil.copy2(src_p, dst_p)
+                except Exception:
+                    pass
+
+            prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dj-prefetch")
+            writer_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dj-writer")
+            last_seen_id = 0
+            try:
+                while not self._stop_event.is_set():
+                    s = get_settings(conn)
+                    batch = conn.execute(
+                        """
+                        SELECT * FROM media_items
+                        WHERE (face_scan_status = 0
+                           OR (face_scan_status = 1 AND face_scan_model_version != ?))
+                        ORDER BY date_taken_ms DESC, media_id DESC
+                        LIMIT 50
+                        """,
+                        (model_ver,),
+                    ).fetchall()
+                    if not batch:
+                        pending_total = 0
                         break
-                    media_id = int(row["media_id"])
-                    path = row["path"]
-                    is_video = bool(row["is_video"])
-                    is_clutter = bool(row["is_clutter"])
-                    mtime = float(row["mtime_sec"])
 
-                    if not os.path.isfile(path):
-                        conn.execute("DELETE FROM media_items WHERE media_id = ?", (media_id,))
-                        conn.commit()
-                        continue
+                    with self._lock:
+                        self.phase = "scanning"
+                        self.total = processed + max(pending_total, len(batch))
 
-                    if (is_video and not s["include_videos"]) or (is_clutter and s["skip_clutter"]):
-                        conn.execute(
-                            "UPDATE media_items SET face_scan_status = 2, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
-                            (model_ver, mtime, media_id),
-                        )
-                        conn.commit()
-                        processed += 1
-                        continue
+                    # Sliding-window prefetch (keeps <= 6 decoded frames in RAM at any instant)
+                    prefetch_window = 6
+                    futures: dict[int, Any] = {}
+                    for p_idx in range(min(prefetch_window, len(batch))):
+                        pr = batch[p_idx]
+                        if not bool(pr["is_video"]) and not (bool(pr["is_clutter"]) and s["skip_clutter"]):
+                            pp = pr["path"]
+                            if os.path.isfile(pp):
+                                futures[p_idx] = prefetch_pool.submit(_prep_still, pp)
 
-                    try:
-                        # Preserve other model versions and user-confirmed/manual faces!
-                        transfer_cands = _load_transfer_candidates(conn, media_id, model_ver)
-                        conn.execute(
-                            "DELETE FROM faces WHERE media_id = ? AND model_version = ? AND assignment_source = 0",
-                            (media_id, model_ver),
-                        )
-                        size_bytes = int(row["size_bytes"] or 0)
-                        extracted = []
-                        if is_video:
-                            dur_ms, vw, vh, thumb_bgr, extracted = engine.process_video_file(
-                                path,
-                                model_mode=det_mode,
-                                recognizer_profile=prof_key,
-                                enable_flip_tta=flip_tta,
-                            )
-                            if thumb_bgr is not None:
-                                _save_thumb(media_id, thumb_bgr)
-                                dhash = compute_dhash(thumb_bgr)
-                                sharp = compute_sharpness(thumb_bgr)
+                    batch_new_ids: List[int] = []
+                    uncommitted = 0
+                    for batch_idx, row in enumerate(batch):
+                        # Submit next prefetch ahead of current item
+                        ahead = batch_idx + prefetch_window
+                        if ahead < len(batch):
+                            ar = batch[ahead]
+                            if not bool(ar["is_video"]) and not (bool(ar["is_clutter"]) and s["skip_clutter"]):
+                                ap = ar["path"]
+                                if os.path.isfile(ap):
+                                    futures[ahead] = prefetch_pool.submit(_prep_still, ap)
+
+                        if self._stop_event.is_set():
+                            break
+                        media_id = int(row["media_id"])
+                        path = row["path"]
+                        is_video = bool(row["is_video"])
+                        is_clutter = bool(row["is_clutter"])
+                        mtime = float(row["mtime_sec"])
+
+                        if not os.path.isfile(path):
+                            with DB_WRITE_LOCK:
+                                conn.execute("DELETE FROM media_items WHERE media_id = ?", (media_id,))
+                                uncommitted += 1
+                            pending_total = max(0, pending_total - 1)
+                            continue
+
+                        if (is_video and not s["include_videos"]) or (is_clutter and s["skip_clutter"]):
+                            with DB_WRITE_LOCK:
                                 conn.execute(
-                                    "UPDATE media_items SET duration_ms=?, width=?, height=?, dhash=?, sharpness=? WHERE media_id=?",
-                                    (dur_ms, vw, vh, dhash, sharp, media_id),
-                                )
-                            elif not extracted:
-                                # Unreadable/unsupported codec video must be flagged as ERROR instead of silently SCANNED
-                                with DB_WRITE_LOCK:
-                                    conn.execute(
-                                        "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
-                                        (model_ver, mtime, media_id),
-                                    )
-                                    conn.commit()
-                                processed += 1
-                                continue
-                        else:
-                            img_bgr = load_image_bgr(path, max_dim=1024)
-                            if img_bgr is None:
-                                conn.execute(
-                                    "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                    "UPDATE media_items SET face_scan_status = 2, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
                                     (model_ver, mtime, media_id),
                                 )
-                                conn.commit()
-                                processed += 1
-                                continue
-                            _save_thumb(media_id, img_bgr)
-                            dhash = compute_dhash(img_bgr)
-                            sharp = compute_sharpness(img_bgr)
-                            h, w = img_bgr.shape[:2]
-                            conn.execute(
-                                "UPDATE media_items SET width=?, height=?, dhash=?, sharpness=? WHERE media_id=?",
-                                (w, h, dhash, sharp, media_id),
-                            )
+                                uncommitted += 1
+                            processed += 1
+                            pending_total = max(0, pending_total - 1)
+                            if uncommitted >= 16:
+                                with DB_WRITE_LOCK:
+                                    conn.commit()
+                                uncommitted = 0
+                            continue
 
-                            # Exact duplicate skip: require non-zero dHash + size_bytes + aspect ratio match
-                            dup_row = None
-                            if dhash != 0 and size_bytes > 0:
-                                dup_row = conn.execute(
-                                    """
-                                    SELECT media_id, width, height FROM media_items
-                                    WHERE face_scan_status = 1
-                                      AND face_scan_model_version = ?
-                                      AND is_video = 0
-                                      AND dhash = ?
-                                      AND size_bytes = ?
-                                      AND media_id != ?
-                                    LIMIT 1
-                                    """,
-                                    (model_ver, dhash, size_bytes, media_id),
-                                ).fetchone()
+                        try:
+                            size_bytes = int(row["size_bytes"] or 0)
+                            extracted = []
+                            img_bgr = None
+                            prepped = None
+                            if batch_idx in futures:
+                                fut = futures.pop(batch_idx)
+                                prepped = fut.result()
 
-                            if dup_row is not None and abs((w / max(1, h)) - (int(dup_row["width"] or w) / max(1, int(dup_row["height"] or h)))) < 0.02:
-                                src_faces = conn.execute(
-                                    "SELECT * FROM faces WHERE media_id = ? AND model_version = ? AND is_ignored = 0",
-                                    (int(dup_row["media_id"]), model_ver),
-                                ).fetchall()
-                                for sf in src_faces:
+                            if is_video:
+                                dur_ms, vw, vh, thumb_bgr, extracted = engine.process_video_file(
+                                    path,
+                                    model_mode=det_mode,
+                                    recognizer_profile=prof_key,
+                                    enable_flip_tta=flip_tta,
+                                )
+                                if thumb_bgr is not None:
+                                    dhash = compute_dhash(thumb_bgr)
+                                    sharp = compute_sharpness(thumb_bgr)
+                                    writer_pool.submit(_write_jpeg, str(THUMBS_DIR / f"{media_id}.jpg"), thumb_bgr, 84)
+                                    with DB_WRITE_LOCK:
+                                        conn.execute(
+                                            "UPDATE media_items SET duration_ms=?, width=?, height=?, dhash=?, sharpness=? WHERE media_id=?",
+                                            (dur_ms, vw, vh, dhash, sharp, media_id),
+                                        )
+                                        uncommitted += 1
+                                elif not extracted:
+                                    # Unreadable/unsupported codec video must be flagged as ERROR instead of silently SCANNED
+                                    with DB_WRITE_LOCK:
+                                        conn.execute(
+                                            "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                            (model_ver, mtime, media_id),
+                                        )
+                                        uncommitted += 1
+                                    processed += 1
+                                    pending_total = max(0, pending_total - 1)
+                                    continue
+                            else:
+                                if prepped is None:
+                                    prepped = _prep_still(path)
+                                if prepped is None:
+                                    with DB_WRITE_LOCK:
+                                        conn.execute(
+                                            "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                            (model_ver, mtime, media_id),
+                                        )
+                                        uncommitted += 1
+                                    processed += 1
+                                    pending_total = max(0, pending_total - 1)
+                                    continue
+                                img_bgr, thumb_arr, dhash, sharp, w, h = prepped
+                                writer_pool.submit(_write_jpeg, str(THUMBS_DIR / f"{media_id}.jpg"), thumb_arr, 84)
+
+                                with DB_WRITE_LOCK:
+                                    # Preserve other model versions and user-confirmed/manual faces!
+                                    transfer_cands = _load_transfer_candidates(conn, media_id, model_ver)
+                                    conn.execute(
+                                        "DELETE FROM faces WHERE media_id = ? AND model_version = ? AND assignment_source = 0",
+                                        (media_id, model_ver),
+                                    )
+                                    conn.execute(
+                                        "UPDATE media_items SET width=?, height=?, dhash=?, sharpness=? WHERE media_id=?",
+                                        (w, h, dhash, sharp, media_id),
+                                    )
+
+                                # Exact duplicate skip: require non-zero dHash + size_bytes + aspect ratio match
+                                dup_row = None
+                                if dhash != 0 and size_bytes > 0:
+                                    dup_row = conn.execute(
+                                        """
+                                        SELECT media_id, width, height FROM media_items
+                                        WHERE face_scan_status = 1
+                                          AND face_scan_model_version = ?
+                                          AND is_video = 0
+                                          AND dhash = ?
+                                          AND size_bytes = ?
+                                          AND media_id != ?
+                                        LIMIT 1
+                                        """,
+                                        (model_ver, dhash, size_bytes, media_id),
+                                    ).fetchone()
+
+                                if dup_row is not None and abs((w / max(1, h)) - (int(dup_row["width"] or w) / max(1, int(dup_row["height"] or h)))) < 0.02:
+                                    src_faces = conn.execute(
+                                        "SELECT * FROM faces WHERE media_id = ? AND model_version = ? AND is_ignored = 0",
+                                        (int(dup_row["media_id"]), model_ver),
+                                    ).fetchall()
+                                    with DB_WRITE_LOCK:
+                                        for sf in src_faces:
+                                            cur = conn.execute(
+                                                """
+                                                INSERT INTO faces (
+                                                    media_id, left_norm, top_norm, right_norm, bottom_norm,
+                                                    det_score, quality_score, embedding, person_id,
+                                                    assignment_source, is_ignored, model_version, video_timestamp_ms
+                                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)
+                                                """,
+                                                (
+                                                    media_id,
+                                                    sf["left_norm"], sf["top_norm"], sf["right_norm"], sf["bottom_norm"],
+                                                    sf["det_score"], sf["quality_score"], sf["embedding"], model_ver,
+                                                ),
+                                            )
+                                            new_fid = int(cur.lastrowid)
+                                            writer_pool.submit(
+                                                _copy_file,
+                                                str(FACE_CROPS_DIR / f"{sf['face_id']}.jpg"),
+                                                str(FACE_CROPS_DIR / f"{new_fid}.jpg"),
+                                            )
+                                            batch_new_ids.append(new_fid)
+                                            total_new_faces += 1
+                                        conn.execute(
+                                            "UPDATE media_items SET face_scan_status = 1, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                            (model_ver, mtime, media_id),
+                                        )
+                                        uncommitted += 1
+                                    processed += 1
+                                    pending_total = max(0, pending_total - 1)
+                                    elapsed = max(0.5, time.monotonic() - start_t)
+                                    pps = processed / elapsed
+                                    with self._lock:
+                                        self.processed = processed
+                                        self.faces_found = total_new_faces
+                                        self.photos_per_sec = pps
+                                        self.eta_text = _format_eta(pending_total, pps)
+                                        self.message = f"Skipped dup {row['file_name']}"
+                                    if uncommitted >= 16:
+                                        with DB_WRITE_LOCK:
+                                            conn.commit()
+                                        uncommitted = 0
+                                    continue
+
+                                extracted = engine.process_frame(
+                                    img_bgr,
+                                    model_mode=det_mode,
+                                    recognizer_profile=prof_key,
+                                    enable_flip_tta=flip_tta,
+                                )
+
+                            with DB_WRITE_LOCK:
+                                if is_video:
+                                    transfer_cands = _load_transfer_candidates(conn, media_id, model_ver)
+                                    conn.execute(
+                                        "DELETE FROM faces WHERE media_id = ? AND model_version = ? AND assignment_source = 0",
+                                        (media_id, model_ver),
+                                    )
+                                for f in extracted:
+                                    matched_prev = _match_transfer_label(
+                                        transfer_cands,
+                                        (f.left_norm, f.top_norm, f.right_norm, f.bottom_norm),
+                                        f.video_timestamp_ms,
+                                    )
+                                    init_pid = matched_prev["person_id"] if matched_prev is not None else None
+                                    init_src = (
+                                        matched_prev["assignment_source"]
+                                        if (matched_prev is not None and matched_prev["assignment_source"] != 0)
+                                        else 0
+                                    )
                                     cur = conn.execute(
                                         """
                                         INSERT INTO faces (
                                             media_id, left_norm, top_norm, right_norm, bottom_norm,
                                             det_score, quality_score, embedding, person_id,
                                             assignment_source, is_ignored, model_version, video_timestamp_ms
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                                         """,
                                         (
                                             media_id,
-                                            sf["left_norm"], sf["top_norm"], sf["right_norm"], sf["bottom_norm"],
-                                            sf["det_score"], sf["quality_score"], sf["embedding"], model_ver,
+                                            f.left_norm,
+                                            f.top_norm,
+                                            f.right_norm,
+                                            f.bottom_norm,
+                                            f.det_score,
+                                            f.quality_score,
+                                            encode_vec(f.embedding),
+                                            init_pid,
+                                            init_src,
+                                            model_ver,
+                                            f.video_timestamp_ms,
                                         ),
                                     )
-                                    new_fid = int(cur.lastrowid)
-                                    src_crop = FACE_CROPS_DIR / f"{sf['face_id']}.jpg"
-                                    if src_crop.is_file():
-                                        try:
-                                            import shutil
-                                            shutil.copy2(src_crop, FACE_CROPS_DIR / f"{new_fid}.jpg")
-                                        except Exception:
-                                            pass
-                                    batch_new_ids.append(new_fid)
+                                    fid = int(cur.lastrowid)
+                                    if matched_prev is not None:
+                                        for bpid in matched_prev["blocked_person_ids"]:
+                                            conn.execute(
+                                                "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
+                                                (fid, bpid),
+                                            )
+                                    writer_pool.submit(_write_jpeg, str(FACE_CROPS_DIR / f"{fid}.jpg"), f.crop_bgr, 90)
+                                    if init_src == 0:
+                                        batch_new_ids.append(fid)
                                     total_new_faces += 1
+
                                 conn.execute(
                                     "UPDATE media_items SET face_scan_status = 1, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
                                     (model_ver, mtime, media_id),
                                 )
+                                uncommitted += 1
+                        except Exception as exc:
+                            with DB_WRITE_LOCK:
+                                conn.execute(
+                                    "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                    (model_ver, mtime, media_id),
+                                )
+                                uncommitted += 1
+                            with self._lock:
+                                self.last_error = f"Skipped {row['file_name']}: {exc}"
+
+                        processed += 1
+                        pending_total = max(0, pending_total - 1)
+                        if uncommitted >= 16:
+                            with DB_WRITE_LOCK:
                                 conn.commit()
-                                processed += 1
-                                elapsed = max(0.5, time.monotonic() - start_t)
-                                pps = processed / elapsed
-                                rem = max(0, pending_count - 1)
-                                with self._lock:
-                                    self.processed = processed
-                                    self.faces_found = total_new_faces
-                                    self.photos_per_sec = pps
-                                    self.eta_text = _format_eta(rem, pps)
-                                    self.message = f"Skipped dup {row['file_name']}"
-                                continue
+                            uncommitted = 0
 
-                            extracted = engine.process_frame(
-                                img_bgr,
-                                model_mode=det_mode,
-                                recognizer_profile=prof_key,
-                                enable_flip_tta=flip_tta,
-                            )
-
-                        for f in extracted:
-                            matched_prev = _match_transfer_label(
-                                transfer_cands,
-                                (f.left_norm, f.top_norm, f.right_norm, f.bottom_norm),
-                                f.video_timestamp_ms,
-                            )
-                            init_pid = matched_prev["person_id"] if matched_prev is not None else None
-                            init_src = (
-                                matched_prev["assignment_source"]
-                                if (matched_prev is not None and matched_prev["assignment_source"] != 0)
-                                else 0
-                            )
-                            cur = conn.execute(
-                                """
-                                INSERT INTO faces (
-                                    media_id, left_norm, top_norm, right_norm, bottom_norm,
-                                    det_score, quality_score, embedding, person_id,
-                                    assignment_source, is_ignored, model_version, video_timestamp_ms
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-                                """,
-                                (
-                                    media_id,
-                                    f.left_norm,
-                                    f.top_norm,
-                                    f.right_norm,
-                                    f.bottom_norm,
-                                    f.det_score,
-                                    f.quality_score,
-                                    encode_vec(f.embedding),
-                                    init_pid,
-                                    init_src,
-                                    model_ver,
-                                    f.video_timestamp_ms,
-                                ),
-                            )
-                            fid = int(cur.lastrowid)
-                            if matched_prev is not None:
-                                for bpid in matched_prev["blocked_person_ids"]:
-                                    conn.execute(
-                                        "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
-                                        (fid, bpid),
-                                    )
-                            cv2.imwrite(str(FACE_CROPS_DIR / f"{fid}.jpg"), f.crop_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                            if init_src == 0:
-                                batch_new_ids.append(fid)
-                            total_new_faces += 1
-
-                        conn.execute(
-                            "UPDATE media_items SET face_scan_status = 1, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
-                            (model_ver, mtime, media_id),
-                        )
-                        conn.commit()
-                    except Exception as exc:
-                        conn.execute(
-                            "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
-                            (model_ver, mtime, media_id),
-                        )
-                        conn.commit()
+                        elapsed = max(0.5, time.monotonic() - start_t)
+                        pps = processed / elapsed
+                        eta = _format_eta(pending_total, pps)
                         with self._lock:
-                            self.last_error = f"Skipped {row['file_name']}: {exc}"
+                            self.processed = processed
+                            self.faces_found = total_new_faces
+                            self.photos_per_sec = pps
+                            self.eta_text = eta
+                            self.message = f"Scanning {row['file_name']}"
 
-                    processed += 1
-                    elapsed = max(0.5, time.monotonic() - start_t)
-                    pps = processed / elapsed
-                    rem = max(0, pending_count - (batch_idx + 1))
-                    eta = _format_eta(rem, pps)
-                    with self._lock:
-                        self.processed = processed
-                        self.faces_found = total_new_faces
-                        self.photos_per_sec = pps
-                        self.eta_text = eta
-                        self.message = f"Scanning {row['file_name']}"
+                    # Flush any remaining batch commits safely
+                    if uncommitted > 0:
+                        with DB_WRITE_LOCK:
+                            conn.commit()
+                        uncommitted = 0
 
-                if batch_new_ids and not self._stop_event.is_set():
-                    with DB_WRITE_LOCK:
-                        assign_new_faces_incremental(conn, batch_new_ids, s["strictness"], model_ver, cache=inc_cache)
+                    # Cancel unused prefetched futures if stopped mid-batch
+                    for fut in futures.values():
+                        fut.cancel()
+
+                    # Skip slow mid-scan incremental clustering during bulk scans (> 200 items);
+                    # final recluster_all() runs cleanly once at the end.
+                    if batch_new_ids and not self._stop_event.is_set() and not bulk_scan_mode:
+                        with DB_WRITE_LOCK:
+                            assign_new_faces_incremental(conn, batch_new_ids, s["strictness"], model_ver, cache=inc_cache)
+            finally:
+                prefetch_pool.shutdown(wait=False, cancel_futures=True)
+                writer_pool.shutdown(wait=True)
 
             if total_new_faces > 0 and not self._stop_event.is_set():
                 with self._lock:
@@ -767,6 +876,16 @@ def api_add_folder(payload: FolderIn):
     return {"folder_id": folder_id, "path": norm, "added_items": added}
 
 
+_CLEANUP_CACHE_LOCK = threading.Lock()
+_cleanup_cache: dict[str, Any] = {"key": None, "groups": []}
+
+
+def _invalidate_cleanup_cache() -> None:
+    with _CLEANUP_CACHE_LOCK:
+        _cleanup_cache["key"] = None
+        _cleanup_cache["groups"] = []
+
+
 @app.delete("/api/folders/{folder_id}")
 def api_remove_folder(folder_id: int):
     conn = connect()
@@ -774,6 +893,7 @@ def api_remove_folder(folder_id: int):
         conn.execute("DELETE FROM folders WHERE folder_id = ?", (folder_id,))
         delete_empty_unnamed_persons(conn)
         conn.commit()
+        _invalidate_cleanup_cache()
         return {"ok": True}
     finally:
         conn.close()
@@ -838,6 +958,7 @@ def api_scan_rescan():
             conn.commit()
         finally:
             conn.close()
+    _invalidate_cleanup_cache()
     scanner.start(auto_refresh=True)
     return {"ok": True}
 
@@ -1402,6 +1523,8 @@ def api_trash_media(payload: TrashIn):
             conn.commit()
         finally:
             conn.close()
+    if trashed > 0:
+        _invalidate_cleanup_cache()
     return {"ok": len(errors) == 0, "trashed": trashed, "errors": errors}
 
 
@@ -1457,17 +1580,42 @@ def api_undo_reject(payload: UndoIn):
 def api_cleanup():
     conn = connect()
     try:
+        sig_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(MAX(media_id), 0) AS max_id,
+                   COALESCE(SUM(size_bytes), 0) AS sum_sz,
+                   ROUND(COALESCE(SUM(sharpness), 0), 1) AS sum_sharp
+            FROM media_items
+            WHERE is_video = 0 AND dhash IS NOT NULL AND dhash != 0
+            """
+        ).fetchone()
+        cache_key = (
+            int(sig_row["cnt"]),
+            int(sig_row["max_id"]),
+            int(sig_row["sum_sz"]),
+            float(sig_row["sum_sharp"]),
+        )
+        with _CLEANUP_CACHE_LOCK:
+            if _cleanup_cache["key"] == cache_key:
+                return {"groups": _cleanup_cache["groups"]}
+
         rows = conn.execute(
             """
             SELECT media_id, file_name, album_name, size_bytes, dhash, sharpness, width, height
             FROM media_items
-            WHERE is_video = 0 AND dhash IS NOT NULL
+            WHERE is_video = 0 AND dhash IS NOT NULL AND dhash != 0
             """
         ).fetchall()
-        items = [dict(r) for r in rows]
-        return {"groups": group_near_duplicates(items, max_distance=8)}
     finally:
         conn.close()
+
+    items = [dict(r) for r in rows]
+    groups = group_near_duplicates(items, max_distance=6, thumbs_dir=THUMBS_DIR)
+    with _CLEANUP_CACHE_LOCK:
+        _cleanup_cache["key"] = cache_key
+        _cleanup_cache["groups"] = groups
+    return {"groups": groups}
 
 
 @app.get("/api/curation/export")

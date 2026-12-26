@@ -111,7 +111,12 @@ fun DateGroupedMediaGrid(
     val scrollFraction by remember {
         derivedStateOf {
             if (totalItems <= 1) 0f
-            else (gridState.firstVisibleItemIndex.toFloat() / (totalItems - 1).toFloat()).coerceIn(0f, 1f)
+            else {
+                val layoutInfo = gridState.layoutInfo
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: gridState.firstVisibleItemIndex
+                val maxFirst = (totalItems - (lastVisible - gridState.firstVisibleItemIndex + 1)).coerceAtLeast(1)
+                (gridState.firstVisibleItemIndex.toFloat() / maxFirst.toFloat()).coerceIn(0f, 1f)
+            }
         }
     }
     val activeBubbleText by remember(entries) {
@@ -248,7 +253,7 @@ fun DateGroupedMediaGrid(
                         .align(Alignment.TopEnd)
                         .offset {
                             IntOffset(
-                                x = (-with(this) { 0.dp.roundToPx() }),
+                                x = 0,
                                 y = thumbOffsetY.coerceIn(16, (trackHeightPx - 120f).roundToInt().coerceAtLeast(16))
                             )
                         }
@@ -295,7 +300,6 @@ fun DateGroupedMediaGrid(
                         .align(Alignment.TopEnd)
                         .offset { IntOffset(0, thumbOffsetY) }
                         .padding(end = 4.dp)
-                        .width(if (isScrubbing) 8.dp else 5.dp)
                         .size(width = if (isScrubbing) 8.dp else 5.dp, height = 44.dp)
                         .clip(RoundedCornerShape(4.dp))
                         .background(

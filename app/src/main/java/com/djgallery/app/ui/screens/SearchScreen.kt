@@ -27,10 +27,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -61,33 +65,45 @@ fun SearchScreen(
     onMediaClick: (List<MediaEntity>, MediaEntity) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
     var typeFilter by remember { mutableStateOf(SearchTypeFilter.ALL) }
+    var filteredMedia by remember { mutableStateOf(allMedia) }
 
     val dateFormatter = remember { SimpleDateFormat("dd MMMM yyyy EEE", Locale.getDefault()) }
 
-    val matchingPeople = remember(query, namedPeople) {
-        val q = query.trim()
+    LaunchedEffect(query) {
+        if (query.isEmpty()) debouncedQuery = ""
+        else {
+            delay(180L)
+            debouncedQuery = query
+        }
+    }
+
+    val matchingPeople = remember(debouncedQuery, namedPeople) {
+        val q = debouncedQuery.trim()
         if (q.isEmpty()) namedPeople.take(8)
         else namedPeople.filter { (it.name ?: "").contains(q, ignoreCase = true) }
     }
 
-    val filteredMedia = remember(allMedia, query, typeFilter) {
-        val q = query.trim().lowercase()
-        allMedia.filter { item ->
-            val typeOk = when (typeFilter) {
-                SearchTypeFilter.ALL -> true
-                SearchTypeFilter.PHOTOS -> !item.isVideo
-                SearchTypeFilter.VIDEOS -> item.isVideo
-                SearchTypeFilter.FAVORITES -> item.isFavorite
-                SearchTypeFilter.CLUTTER -> MediaRepository.isClutterItem(item)
+    LaunchedEffect(allMedia, debouncedQuery, typeFilter) {
+        val q = debouncedQuery.trim().lowercase()
+        filteredMedia = withContext(Dispatchers.Default) {
+            allMedia.filter { item ->
+                val typeOk = when (typeFilter) {
+                    SearchTypeFilter.ALL -> true
+                    SearchTypeFilter.PHOTOS -> !item.isVideo
+                    SearchTypeFilter.VIDEOS -> item.isVideo
+                    SearchTypeFilter.FAVORITES -> item.isFavorite
+                    SearchTypeFilter.CLUTTER -> MediaRepository.isClutterItem(item)
+                }
+                if (!typeOk) return@filter false
+                if (q.isEmpty()) return@filter true
+                val dateText = dateFormatter.format(Date(item.dateTakenMs)).lowercase()
+                item.displayName.lowercase().contains(q) ||
+                    item.bucketName.lowercase().contains(q) ||
+                    item.relativePath.lowercase().contains(q) ||
+                    dateText.contains(q)
             }
-            if (!typeOk) return@filter false
-            if (q.isEmpty()) return@filter true
-            val dateText = dateFormatter.format(Date(item.dateTakenMs)).lowercase()
-            item.displayName.lowercase().contains(q) ||
-                item.bucketName.lowercase().contains(q) ||
-                item.relativePath.lowercase().contains(q) ||
-                dateText.contains(q)
         }
     }
 

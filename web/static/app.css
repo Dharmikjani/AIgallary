@@ -321,9 +321,10 @@
     }
 
     .merge-bar {
-      position: fixed; bottom: 24px; left: calc(248px + 50%); transform: translateX(-50%);
+      position: fixed; bottom: 24px; left: calc(124px + 50%); transform: translateX(-50%);
       background: var(--accent); color: #fff; padding: 10px 18px; border-radius: 999px;
       display: none; align-items: center; gap: 12px; z-index: 90; font-weight: 600;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); max-width: calc(100vw - 270px); flex-wrap: wrap;
     }
     .merge-bar.show { display: flex; }
 
@@ -331,10 +332,72 @@
       position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(90px);
       background: #1f2430; color: #fff; border: 1px solid rgba(255,255,255,0.14);
       border-radius: 16px; padding: 12px 18px; display: flex; align-items: center;
-      gap: 16px; z-index: 200; transition: transform 0.22s ease; font-size: 13.5px;
+      gap: 16px; z-index: 200; transition: transform 0.22s ease, bottom 0.2s ease; font-size: 13.5px;
+      max-width: calc(100vw - 32px);
     }
     .snackbar.show { transform: translateX(-50%) translateY(0); }
+    body.has-merge-bar .snackbar { bottom: 84px; }
+
+    /* Sideways / Portrait laptop rotate mode */
+    html.rotate-ccw, html.rotate-cw { overflow: hidden; }
+    body.rotate-ccw, body.rotate-cw {
+      position: fixed;
+      top: 50%; left: 50%;
+      width: 100vh; height: 100vw;
+      transform-origin: center center;
+    }
+    body.rotate-ccw { transform: translate(-50%, -50%) rotate(-90deg); }
+    body.rotate-cw { transform: translate(-50%, -50%) rotate(90deg); }
+    body.rotate-ccw .sidebar, body.rotate-cw .sidebar { width: 190px; }
+    body.rotate-ccw .viewer-side, body.rotate-cw .viewer-side { display: none; }
+    body.rotate-ccw .viewer-stage, body.rotate-cw .viewer-stage { padding: 6px; }
+    body.rotate-ccw .viewer-inner img,
+    body.rotate-ccw .viewer-inner video,
+    body.rotate-cw .viewer-inner img,
+    body.rotate-cw .viewer-inner video {
+      max-height: calc(100vw - 68px);
+      max-width: calc(100vh - 12px);
+      border-radius: 6px;
+    }
+    .viewer-fullscreen .viewer-side { display: none; }
+    .viewer-fullscreen .viewer-stage { padding: 4px; }
+    .viewer-fullscreen .viewer-inner img,
+    .viewer-fullscreen .viewer-inner video {
+      max-height: calc(100vh - 64px);
+      max-width: 100%;
+    }
+    body.rotate-ccw.viewer-fullscreen .viewer-inner img,
+    body.rotate-ccw.viewer-fullscreen .viewer-inner video,
+    body.rotate-cw.viewer-fullscreen .viewer-inner img,
+    body.rotate-cw.viewer-fullscreen .viewer-inner video {
+      max-height: calc(100vw - 64px);
+      max-width: 100%;
+    }
+    .btn.rotate-active { background: var(--accent-soft); color: var(--accent); border-color: rgba(35, 132, 255, 0.45); }
     .undo-btn { background: none; border: none; color: #6ab0ff; font-weight: 800; cursor: pointer; }
+
+    .spinner {
+      width: 28px; height: 28px; border-radius: 50%;
+      border: 3px solid var(--surface-3); border-top-color: var(--accent);
+      animation: dj-spin 0.75s linear infinite;
+    }
+    @keyframes dj-spin { to { transform: rotate(360deg); } }
+
+    .scan-err { color: var(--amber); font-size: 12px; margin-top: 2px; }
+
+    @media (max-width: 900px) {
+      .sidebar { width: 70px; padding: 14px 8px; align-items: center; }
+      .brand { padding: 4px 0 12px; justify-content: center; }
+      .brand > div:last-child, .nav-label, .nav-badge, .sidebar-footer { display: none; }
+      .nav-item { justify-content: center; padding: 11px 8px; }
+      .nav-left { gap: 0; font-size: 0; }
+      .topbar { padding: 10px 14px; flex-wrap: wrap; }
+      .search-box { max-width: none; min-width: 180px; }
+      .merge-bar { left: 50%; max-width: calc(100vw - 24px); }
+      .viewer-body { flex-direction: column; }
+      .viewer-side { width: 100%; max-height: 36vh; border-left: none; border-top: 1px solid rgba(255,255,255,0.08); }
+      .settings-grid { grid-template-columns: 1fr; }
+    }
 
     .dialog-backdrop {
       position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 150;

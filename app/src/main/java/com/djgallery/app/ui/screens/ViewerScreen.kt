@@ -941,7 +941,7 @@ private fun VideoViewerPage(
             ) {
                 items(seekableFaces, key = { it.faceId }) { face ->
                     val tsMs = face.videoTimestampMs ?: 0L
-                    val labelName = face.personName ?: "Person #${face.personId ?: "?"}"
+                    val labelName = face.personName ?: "Unnamed"
                     FilterChip(
                         selected = false,
                         onClick = {

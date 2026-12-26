@@ -3,6 +3,7 @@ import math
 import os
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import cv2
@@ -17,7 +18,16 @@ try:
 except Exception:
     pass
 
+try:
+    from turbojpeg import TJPF_BGR, TurboJPEG  # type: ignore
+
+    _TURBOJPEG = TurboJPEG()
+except Exception:
+    TJPF_BGR = None
+    _TURBOJPEG = None
+
 from config import (
+    DATA_DIR,
     DETECTOR_FILES,
     MAX_VIDEO_KEYFRAMES,
     VIDEO_DEDUP_SIM,
@@ -74,12 +84,92 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b))
 
 
-def preferred_ort_providers() -> List[str]:
-    """Use DirectML GPU provider when installed (Windows), safely falling back to CPU."""
+def _recommended_intra_threads() -> int:
+    """Use physical core count (clamped 1..4) to avoid HT contention on Intel laptops."""
+    logical = os.cpu_count() or 4
+    physical = logical // 2 if logical >= 6 else logical
+    return max(1, min(4, physical))
+
+
+def _openvino_cache_dir() -> str:
+    d = DATA_DIR / "ov_cache"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return str(d)
+
+
+def preferred_ort_providers() -> List:
+    """
+    Prefer Intel OpenVINO EP (Ice Lake+ AVX-512 / iGPU FP16), then DirectML GPU,
+    safely falling back to CPUExecutionProvider.
+    Override OpenVINO target via env var DJ_OPENVINO_DEVICE=CPU|GPU|AUTO.
+    """
     available = set(ort.get_available_providers())
+    providers: List = []
+    if "OpenVINOExecutionProvider" in available:
+        ov_dev = os.environ.get("DJ_OPENVINO_DEVICE", "GPU").strip().upper()
+        ov_cache = _openvino_cache_dir()
+        if ov_dev == "GPU":
+            providers.append(
+                (
+                    "OpenVINOExecutionProvider",
+                    {"device_type": "GPU", "precision": "FP16", "cache_dir": ov_cache},
+                )
+            )
+            providers.append(
+                (
+                    "OpenVINOExecutionProvider",
+                    {"device_type": "CPU", "cache_dir": ov_cache},
+                )
+            )
+        else:
+            providers.append(
+                (
+                    "OpenVINOExecutionProvider",
+                    {"device_type": ov_dev, "cache_dir": ov_cache},
+                )
+            )
     if "DmlExecutionProvider" in available:
-        return ["DmlExecutionProvider", "CPUExecutionProvider"]
-    return ["CPUExecutionProvider"]
+        providers.append("DmlExecutionProvider")
+    providers.append("CPUExecutionProvider")
+    return providers
+
+
+def build_ort_session(model_path: str, num_threads: int = 4) -> ort.InferenceSession:
+    """Create a tuned ONNX Runtime session with graceful provider-by-provider fallback."""
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = max(1, min(4, num_threads))
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.enable_cpu_mem_arena = True
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+    for cand in preferred_ort_providers():
+        try:
+            sess_providers = [cand, "CPUExecutionProvider"] if cand != "CPUExecutionProvider" else ["CPUExecutionProvider"]
+            return ort.InferenceSession(model_path, sess_options=opts, providers=sess_providers)
+        except Exception:
+            continue
+    return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+
+def _apply_exif_orientation(img_bgr: np.ndarray, orient: int) -> np.ndarray:
+    if orient == 2:
+        return cv2.flip(img_bgr, 1)
+    if orient == 3:
+        return cv2.rotate(img_bgr, cv2.ROTATE_180)
+    if orient == 4:
+        return cv2.flip(img_bgr, 0)
+    if orient == 5:
+        return cv2.transpose(img_bgr)
+    if orient == 6:
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if orient == 7:
+        return cv2.flip(cv2.transpose(img_bgr), 0)
+    if orient == 8:
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return img_bgr
 
 
 def _gray_thumb_32(img_bgr: np.ndarray) -> np.ndarray:
@@ -97,8 +187,79 @@ def _dynamic_video_keyframes(duration_ms: int, max_frames: int = MAX_VIDEO_KEYFR
     return max_frames
 
 
+_JPEG_EXTS = {".jpg", ".jpeg", ".jfif"}
+
+
+def _fast_jpeg_header(path: str) -> Tuple[int, int, int]:
+    """Read (width, height, exif_orientation) lazily from JPEG header without decoding pixels."""
+    with Image.open(path) as img:
+        w, h = img.size
+        orient = 1
+        try:
+            exif = img.getexif()
+            if exif:
+                orient = int(exif.get(274, 1) or 1)
+        except Exception:
+            orient = 1
+        return w, h, orient
+
+
 def load_image_bgr(path: str, max_dim: int = 1024) -> Optional[np.ndarray]:
-    """EXIF-safe image loader returning BGR uint8 ndarray downscaled to max_dim (with JPEG draft fast decode)."""
+    """
+    Fast EXIF-safe image loader returning BGR uint8 ndarray downscaled to max_dim.
+    Uses PyTurboJPEG (when installed) or OpenCV IMREAD_REDUCED_COLOR_* on large JPEGs,
+    falling back seamlessly to Pillow draft() + exif_transpose() for HEIC/WebP/PNG/GIF/rotated files.
+    """
+    ext = Path(path).suffix.lower()
+    if ext in _JPEG_EXTS:
+        try:
+            w, h, orient = _fast_jpeg_header(path)
+            max_side = max(w, h)
+            if max_side > 0:
+                if _TURBOJPEG is not None and TJPF_BGR is not None:
+                    with open(path, "rb") as fh:
+                        raw = fh.read()
+                    if max_side >= max_dim * 4:
+                        sf = (1, 4)
+                    elif max_side >= max_dim * 2:
+                        sf = (1, 2)
+                    else:
+                        sf = (1, 1)
+                    bgr = _TURBOJPEG.decode(raw, pixel_format=TJPF_BGR, scaling_factor=sf)
+                    if bgr is not None and bgr.size > 0:
+                        bgr = _apply_exif_orientation(bgr, orient)
+                        bh, bw = bgr.shape[:2]
+                        if max(bw, bh) > max_dim:
+                            sc = max_dim / float(max(bw, bh))
+                            bgr = cv2.resize(
+                                bgr,
+                                (max(1, int(round(bw * sc))), max(1, int(round(bh * sc)))),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        return bgr
+                elif orient == 1:
+                    if max_side >= max_dim * 4:
+                        flag = cv2.IMREAD_REDUCED_COLOR_4
+                    elif max_side >= max_dim * 2:
+                        flag = cv2.IMREAD_REDUCED_COLOR_2
+                    else:
+                        flag = cv2.IMREAD_COLOR
+                    # np.fromfile handles Unicode Windows paths safely
+                    raw_buf = np.fromfile(path, dtype=np.uint8)
+                    bgr = cv2.imdecode(raw_buf, flag)
+                    if bgr is not None and bgr.size > 0:
+                        bh, bw = bgr.shape[:2]
+                        if max(bw, bh) > max_dim:
+                            sc = max_dim / float(max(bw, bh))
+                            bgr = cv2.resize(
+                                bgr,
+                                (max(1, int(round(bw * sc))), max(1, int(round(bh * sc)))),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        return bgr
+        except Exception:
+            pass
+
     try:
         with Image.open(path) as img:
             try:
@@ -252,16 +413,21 @@ class ScrfdDetector:
     NUM_ANCHORS = 2
 
     def __init__(self, model_path: str, num_threads: int = 4):
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, min(4, num_threads))
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        providers = preferred_ort_providers()
-        try:
-            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
-        except Exception:
-            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self.session = build_ort_session(model_path, num_threads=num_threads)
         self.input_name = self.session.get_inputs()[0].name
         self.active_provider = self.session.get_providers()[0]
+        self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
+
+    def _get_centers(self, feat_w: int, feat_h: int, stride: int) -> np.ndarray:
+        key = (feat_w, feat_h, stride)
+        cached = self._anchor_cache.get(key)
+        if cached is not None:
+            return cached
+        ys, xs = np.mgrid[0:feat_h, 0:feat_w]
+        centers = np.stack([xs.ravel(), ys.ravel()], axis=1).astype(np.float32) * float(stride)
+        centers = np.repeat(centers, self.NUM_ANCHORS, axis=0)
+        self._anchor_cache[key] = centers
+        return centers
 
     def detect(self, img_bgr: np.ndarray, score_thresh: float = 0.45, nms_thresh: float = 0.40) -> List[DetectedFace]:
         h, w = img_bgr.shape[:2]
@@ -296,33 +462,40 @@ class ScrfdDetector:
                 kps_map[stride] = flat
 
         candidates: List[DetectedFace] = []
+        fw = float(w)
+        fh = float(h)
+        inv_scale = 1.0 / det_scale
         for stride in self.STRIDES:
             if stride not in scores_map or stride not in bboxes_map or stride not in kps_map:
                 continue
             scores = scores_map[stride]
-            bboxes = bboxes_map[stride]
-            kps = kps_map[stride]
-            feat_w = self.INPUT_SIZE // stride
-            feat_h = self.INPUT_SIZE // stride
+            keep = np.flatnonzero(scores >= score_thresh)
+            if keep.size == 0:
+                continue
+            centers = self._get_centers(self.INPUT_SIZE // stride, self.INPUT_SIZE // stride, stride)
+            ck = centers[keep]
+            bk = bboxes_map[stride][keep] * float(stride)
+            x1s = np.clip((ck[:, 0] - bk[:, 0]) * inv_scale, 0.0, fw)
+            y1s = np.clip((ck[:, 1] - bk[:, 1]) * inv_scale, 0.0, fh)
+            x2s = np.clip((ck[:, 0] + bk[:, 2]) * inv_scale, 0.0, fw)
+            y2s = np.clip((ck[:, 1] + bk[:, 3]) * inv_scale, 0.0, fh)
+            valid_mask = (x2s > x1s + 2.0) & (y2s > y1s + 2.0)
+            if not np.any(valid_mask):
+                continue
 
-            # Vectorized anchor grid matching ScrfdDetector.kt
-            ys, xs = np.mgrid[0:feat_h, 0:feat_w]
-            centers = np.stack([xs.ravel(), ys.ravel()], axis=1).astype(np.float32) * stride
-            centers = np.repeat(centers, self.NUM_ANCHORS, axis=0)
-
-            keep = np.where(scores >= score_thresh)[0]
-            for idx in keep:
-                cx, cy = float(centers[idx, 0]), float(centers[idx, 1])
-                b = bboxes[idx] * stride
-                x1 = max(0.0, min(float(w), (cx - float(b[0])) / det_scale))
-                y1 = max(0.0, min(float(h), (cy - float(b[1])) / det_scale))
-                x2 = max(0.0, min(float(w), (cx + float(b[2])) / det_scale))
-                y2 = max(0.0, min(float(h), (cy + float(b[3])) / det_scale))
-                if x2 <= x1 + 2.0 or y2 <= y1 + 2.0:
-                    continue
-                kp_raw = kps[idx].reshape(5, 2) * stride
-                kp_out = np.stack([(cx + kp_raw[:, 0]) / det_scale, (cy + kp_raw[:, 1]) / det_scale], axis=1).astype(np.float32)
-                candidates.append(DetectedFace(x1, y1, x2, y2, float(scores[idx]), kp_out))
+            v_idx = np.flatnonzero(valid_mask)
+            kp_raw = kps_map[stride][keep[v_idx]].reshape(-1, 5, 2) * float(stride)
+            ck_v = ck[v_idx][:, None, :]
+            kp_out = (ck_v + kp_raw) * inv_scale
+            sc_v = scores[keep[v_idx]].tolist()
+            x1_l = x1s[v_idx].tolist()
+            y1_l = y1s[v_idx].tolist()
+            x2_l = x2s[v_idx].tolist()
+            y2_l = y2s[v_idx].tolist()
+            for m in range(len(sc_v)):
+                candidates.append(
+                    DetectedFace(x1_l[m], y1_l[m], x2_l[m], y2_l[m], float(sc_v[m]), kp_out[m].astype(np.float32, copy=False))
+                )
 
         return self._nms(candidates, nms_thresh)
 
@@ -330,6 +503,16 @@ class ScrfdDetector:
     def _nms(boxes: List[DetectedFace], iou_thresh: float, iom_thresh: float = 0.0) -> List[DetectedFace]:
         if len(boxes) <= 1:
             return boxes
+        if iom_thresh <= 0.0 and hasattr(cv2, "dnn") and hasattr(cv2.dnn, "NMSBoxes"):
+            rects = [[float(b.left), float(b.top), float(b.right - b.left), float(b.bottom - b.top)] for b in boxes]
+            scores = [float(b.score) for b in boxes]
+            idxs = cv2.dnn.NMSBoxes(rects, scores, 0.0, float(iou_thresh))
+            if len(idxs) == 0:
+                return []
+            flat = np.asarray(idxs).reshape(-1).tolist()
+            kept = [boxes[i] for i in flat]
+            kept.sort(key=lambda b: b.score, reverse=True)
+            return kept
         boxes = sorted(boxes, key=lambda b: b.score, reverse=True)
         suppressed = [False] * len(boxes)
         kept: List[DetectedFace] = []
@@ -361,14 +544,7 @@ class AdaFaceEmbedder:
     """512-D L2-normalized AdaFace IR-101 embedder (BGR channel order + Horizontal Flip TTA)."""
 
     def __init__(self, model_path: str, use_bgr: bool = True, enable_flip_tta: bool = True, num_threads: int = 4):
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, min(4, num_threads))
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        providers = preferred_ort_providers()
-        try:
-            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
-        except Exception:
-            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self.session = build_ort_session(model_path, num_threads=num_threads)
         self.input_name = self.session.get_inputs()[0].name
         self.active_provider = self.session.get_providers()[0]
         self.use_bgr = use_bgr
@@ -381,9 +557,10 @@ class AdaFaceEmbedder:
         out = self.session.run(None, {self.input_name: blob})[0][0]
         return l2_normalize(out)
 
-    def embed(self, aligned_bgr: np.ndarray) -> np.ndarray:
+    def embed(self, aligned_bgr: np.ndarray, use_flip_tta: Optional[bool] = None) -> np.ndarray:
         orig = self._run_single(aligned_bgr)
-        if not self.enable_flip_tta:
+        do_flip = self.enable_flip_tta if use_flip_tta is None else bool(use_flip_tta)
+        if not do_flip:
             return orig
         flipped = self._run_single(cv2.flip(aligned_bgr, 1))
         return l2_normalize(orig + flipped)
@@ -396,7 +573,7 @@ class FaceEngine:
         self._detector_mode: Optional[str] = None
         self._embedder: Optional[AdaFaceEmbedder] = None
         self._embedder_profile: Optional[str] = None
-        self._threads = max(1, min(4, os.cpu_count() or 4))
+        self._threads = _recommended_intra_threads()
 
     def ensure_loaded(
         self,
@@ -441,17 +618,37 @@ class FaceEngine:
         h, w = img_bgr.shape[:2]
         dets = self._detector.detect(img_bgr, score_thresh=0.45, nms_thresh=0.40)
 
-        # Smart Zoom Pass (2-Step Detection): only for confirmed group photos (>= 3 faces)
-        # Run 2x2 overlapping tiles (55% size) to catch tiny back-row faces without slowing normal photos.
-        if video_timestamp_ms is None and len(dets) >= 3 and max(w, h) >= 800:
-            tw = max(1, int(round(w * 0.55)))
-            th = max(1, int(round(h * 0.55)))
-            offsets = [
-                (0, 0),
-                (max(0, w - tw), 0),
-                (0, max(0, h - th)),
-                (max(0, w - tw), max(0, h - th)),
-            ]
+        # Adaptive SAHI Smart Zoom Pass:
+        # Run overlapping tiles only on high-res group/crowd shots with small faces.
+        # Uses 2x1 horizontal tiles on wide landscapes / 1x2 vertical on tall portraits (half the cost of 2x2).
+        min_det_dim = min((min(d.right - d.left, d.bottom - d.top) for d in dets), default=999.0)
+        needs_zoom = (
+            video_timestamp_ms is None
+            and max(w, h) >= 960
+            and ((len(dets) >= 3 and min_det_dim < 75.0) or len(dets) >= 6)
+        )
+        if needs_zoom:
+            ar = w / float(max(1, h))
+            if ar >= 1.35:
+                # 2 overlapping horizontal tiles (60% width x full height)
+                tw = max(1, int(round(w * 0.60)))
+                th = h
+                offsets = [(0, 0), (max(0, w - tw), 0)]
+            elif ar <= (1.0 / 1.35):
+                # 2 overlapping vertical tiles (full width x 60% height)
+                tw = w
+                th = max(1, int(round(h * 0.60)))
+                offsets = [(0, 0), (0, max(0, h - th))]
+            else:
+                # Near-square crowd photo: 2x2 overlapping tiles
+                tw = max(1, int(round(w * 0.55)))
+                th = max(1, int(round(h * 0.55)))
+                offsets = [
+                    (0, 0),
+                    (max(0, w - tw), 0),
+                    (0, max(0, h - th)),
+                    (max(0, w - tw), max(0, h - th)),
+                ]
             combined = list(dets)
             for ox, oy in offsets:
                 tile = img_bgr[oy : oy + th, ox : ox + tw]
@@ -473,6 +670,7 @@ class FaceEngine:
             # Use IoU + IoM (Intersection over Minimum) so tile-clipped duplicate faces are always suppressed
             dets = ScrfdDetector._nms(combined, iou_thresh=0.35, iom_thresh=0.55)
 
+        is_extreme_rec = recognizer_profile == "extreme_adaface"
         results: List[ExtractedFace] = []
         for d in dets:
             bw = d.right - d.left
@@ -492,7 +690,20 @@ class FaceEngine:
             if lap_var < 12.0 and min_dim < 42.0:
                 continue
             quality = compute_quality_score(aligned, bw, bh, eff_score, eff_kps, lap_var=lap_var)
-            emb = self._embedder.embed(aligned)
+            # Selective Flip TTA: always ON for Extreme AdaFace; for Fast MBF skip on crisp frontal shots
+            if not enable_flip_tta:
+                do_flip = False
+            elif is_extreme_rec:
+                do_flip = True
+            else:
+                is_crisp_frontal = (
+                    min_dim >= 64.0
+                    and quality >= 0.65
+                    and eff_score >= 0.80
+                    and (bw / max(1.0, bh)) <= 0.90
+                )
+                do_flip = not is_crisp_frontal
+            emb = self._embedder.embed(aligned, use_flip_tta=do_flip)
             crop = padded_face_crop(img_bgr, d.left, d.top, d.right, d.bottom)
             results.append(
                 ExtractedFace(

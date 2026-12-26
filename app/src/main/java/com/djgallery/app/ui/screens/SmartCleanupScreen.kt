@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -38,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -81,6 +83,10 @@ fun SmartCleanupScreen(
                 g.items.filter { it.mediaStoreId != g.recommendedKeepId }.map { it.mediaStoreId }
             }.toSet()
         )
+    }
+    var pendingBestTrashId by remember { mutableStateOf<Long?>(null) }
+    val effectiveTrashIds = remember(selectedToTrash, mediaById) {
+        selectedToTrash.filter { it in mediaById }.toSet()
     }
 
     Scaffold(
@@ -217,10 +223,12 @@ fun SmartCleanupScreen(
                                                     shape = RoundedCornerShape(14.dp)
                                                 )
                                                 .clickable {
-                                                    selectedToTrash = if (markedTrash) {
-                                                        selectedToTrash - hashed.mediaStoreId
+                                                    if (markedTrash) {
+                                                        selectedToTrash = selectedToTrash - hashed.mediaStoreId
+                                                    } else if (isBest) {
+                                                        pendingBestTrashId = hashed.mediaStoreId
                                                     } else {
-                                                        selectedToTrash + hashed.mediaStoreId
+                                                        selectedToTrash = selectedToTrash + hashed.mediaStoreId
                                                     }
                                                 }
                                         ) {
@@ -290,11 +298,13 @@ fun SmartCleanupScreen(
                 }
             }
 
-            if (selectedToTrash.isNotEmpty() && !isScanning) {
+            if (effectiveTrashIds.isNotEmpty() && !isScanning) {
                 Button(
                     onClick = {
-                        val items = allMedia.filter { it.mediaStoreId in selectedToTrash }
-                        onTrashItems(items)
+                        val items = effectiveTrashIds.mapNotNull { mediaById[it] }
+                        if (items.isNotEmpty()) {
+                            onTrashItems(items)
+                        }
                     },
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier
@@ -305,9 +315,34 @@ fun SmartCleanupScreen(
                 ) {
                     Icon(Icons.Filled.DeleteOutline, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Move ${selectedToTrash.size} extras to Trash")
+                    Text("Move ${effectiveTrashIds.size} extras to Trash")
                 }
             }
         }
+    }
+
+    pendingBestTrashId?.let { bestId ->
+        AlertDialog(
+            onDismissRequest = { pendingBestTrashId = null },
+            title = { Text("Trash the BEST shot?") },
+            text = {
+                Text("This photo was marked as the sharpest/best shot in its group. Are you sure you want to mark it for Trash?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        selectedToTrash = selectedToTrash + bestId
+                        pendingBestTrashId = null
+                    }
+                ) {
+                    Text("Mark for Trash")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingBestTrashId = null }) {
+                    Text("Keep")
+                }
+            }
+        )
     }
 }

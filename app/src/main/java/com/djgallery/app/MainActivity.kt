@@ -354,21 +354,27 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     trashCount = trashed.size,
                                     onSortModeChange = viewModel::setAlbumSortMode,
                                     onOpenFavorites = {
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Album("Favorites", AlbumKind.Favorites)
                                     },
                                     onOpenVideos = {
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Album("Videos", AlbumKind.Videos)
                                     },
                                     onOpenTrash = {
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Album("Trash", AlbumKind.Trash)
                                     },
                                     onOpenCleanup = {
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Cleanup
                                     },
                                     onOpenSearch = {
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Search
                                     },
                                     onOpenAlbum = { album ->
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Album(
                                             album.bucketName,
                                             AlbumKind.Bucket(album.bucketId)
@@ -402,11 +408,13 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onIncludeVideosChange = viewModel::setIncludeVideosInFaceScan,
                                     onToggleMinPhotosFilter = viewModel::setMinPhotosForUnnamed,
                                     onPersonClick = { person ->
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Person(person.personId)
                                     },
                                     onMergePeople = viewModel::mergePersons,
                                     onOpenSettings = { showSettings = true },
                                     onShowTogether = { ids ->
+                                        viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Album(
                                             "Photos Together",
                                             AlbumKind.Together(ids)
@@ -448,7 +456,10 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             mediaList = albumMedia,
                             gridColumns = settings.gridColumns,
                             selectedIds = selectedMediaIds,
-                            onBack = { backStack = backStack.dropLast(1) },
+                            onBack = {
+                                viewModel.clearMediaSelection()
+                                backStack = backStack.dropLast(1)
+                            },
                             onMediaClick = { item ->
                                 backStack = backStack + AppOverlayRoute.Viewer(albumMedia, item.mediaStoreId)
                             },
@@ -497,7 +508,10 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                         PersonDetailScreen(
                             personId = overlay.personId,
                             viewModel = viewModel,
-                            onBack = { backStack = backStack.dropLast(1) },
+                            onBack = {
+                                viewModel.clearMediaSelection()
+                                backStack = backStack.dropLast(1)
+                            },
                             onMediaClick = { list, item ->
                                 backStack = backStack + AppOverlayRoute.Viewer(list, item.mediaStoreId)
                             },
@@ -516,6 +530,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             viewModel = viewModel,
                             onBack = { backStack = backStack.dropLast(1) },
                             onOpenPerson = { pid ->
+                                viewModel.clearMediaSelection()
                                 backStack = backStack + AppOverlayRoute.Person(pid)
                             },
                             onEditClick = { item ->
@@ -557,6 +572,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             gridColumns = settings.gridColumns,
                             onBack = { backStack = backStack.dropLast(1) },
                             onOpenPerson = { pid ->
+                                viewModel.clearMediaSelection()
                                 backStack = backStack + AppOverlayRoute.Person(pid)
                             },
                             onMediaClick = { list, item ->
