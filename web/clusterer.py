@@ -455,40 +455,71 @@ def _build_snn_graph_and_chinese_whispers(
     return labels
 
 
+class IncrementalClusterCache:
+    """In-memory cluster state kept during a scan so each batch avoids reloading all faces from SQLite."""
+
+    def __init__(self, conn: sqlite3.Connection, model_version: int):
+        self.model_version = model_version
+        all_rows = _fetch_faces_with_media(conn, model_version)
+        self.blocked_map: Dict[int, Set[int]] = _load_constraints(conn)
+        person_rows = conn.execute("SELECT * FROM persons").fetchall()
+        self.named_map: Dict[int, bool] = {int(p["person_id"]): p["name"] is not None for p in person_rows}
+        self.faces_by_person: Dict[int, List[ClusterFace]] = {}
+        for r in all_rows:
+            cf = _row_to_cf(r, model_version)
+            if cf is not None and cf.person_id is not None:
+                self.faces_by_person.setdefault(cf.person_id, []).append(cf)
+        self.cluster_persons: List[ClusterPerson] = [
+            _build_cluster_person(
+                int(p["person_id"]),
+                self.named_map[int(p["person_id"])],
+                self.faces_by_person.get(int(p["person_id"]), []),
+            )
+            for p in person_rows
+        ]
+        self.cp_index: Dict[int, int] = {cp.person_id: i for i, cp in enumerate(self.cluster_persons)}
+
+
 def assign_new_faces_incremental(
     conn: sqlite3.Connection,
     new_face_ids: List[int],
     strictness: str,
     model_version: int,
+    cache: Optional[IncrementalClusterCache] = None,
 ) -> None:
     if not new_face_ids:
         return
     cfg = get_model_thresholds(model_version, strictness)
-    all_rows = _fetch_faces_with_media(conn, model_version)
+    if cache is None or cache.model_version != model_version:
+        state = IncrementalClusterCache(conn, model_version)
+    else:
+        state = cache
+
+    # Fetch ONLY the newly inserted faces (instead of reloading the entire 30k+ table!)
     decoded: Dict[int, ClusterFace] = {}
-    for r in all_rows:
-        cf = _row_to_cf(r, model_version)
-        if cf is not None:
-            decoded[cf.face_id] = cf
-
-    blocked_map = _load_constraints(conn)
-    person_rows = conn.execute("SELECT * FROM persons").fetchall()
-    named_map = {int(p["person_id"]): p["name"] is not None for p in person_rows}
-
-    faces_by_person: Dict[int, List[ClusterFace]] = {}
-    for cf in decoded.values():
-        if cf.person_id is not None:
-            faces_by_person.setdefault(cf.person_id, []).append(cf)
-
-    cluster_persons: List[ClusterPerson] = [
-        _build_cluster_person(
-            int(p["person_id"]),
-            named_map[int(p["person_id"])],
-            faces_by_person.get(int(p["person_id"]), []),
-        )
-        for p in person_rows
-    ]
-    cp_index = {cp.person_id: i for i, cp in enumerate(cluster_persons)}
+    for i in range(0, len(new_face_ids), 400):
+        chunk = [int(x) for x in new_face_ids[i : i + 400]]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT f.*, m.is_video, m.date_taken_ms, m.width AS media_width, m.height AS media_height
+            FROM faces f
+            INNER JOIN media_items m ON m.media_id = f.media_id
+            WHERE f.is_ignored = 0 AND f.model_version = ? AND f.face_id IN ({placeholders})
+            """,
+            [model_version, *chunk],
+        ).fetchall()
+        for r in rows:
+            cf = _row_to_cf(r, model_version)
+            if cf is not None:
+                decoded[cf.face_id] = cf
+        # Refresh negative constraints only for transferred new faces
+        nc_rows = conn.execute(
+            f"SELECT face_id, blocked_person_id FROM negative_constraints WHERE face_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for nr in nc_rows:
+            state.blocked_map.setdefault(int(nr["face_id"]), set()).add(int(nr["blocked_person_id"]))
 
     for fid in new_face_ids:
         cf = decoded.get(fid)
@@ -496,8 +527,8 @@ def assign_new_faces_incremental(
             continue
         matched = find_best_matching_person(
             embedding=cf.embedding,
-            persons=cluster_persons,
-            blocked_person_ids=blocked_map.get(fid, set()),
+            persons=state.cluster_persons,
+            blocked_person_ids=state.blocked_map.get(fid, set()),
             threshold=cfg["assign"],
             cand_media_id=cf.media_id,
             cand_is_video=cf.is_video,
@@ -509,16 +540,17 @@ def assign_new_faces_incremental(
         if matched is None:
             cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
             target_pid = int(cur.lastrowid)
-            new_list = [ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms)]
-            faces_by_person[target_pid] = new_list
-            cp_index[target_pid] = len(cluster_persons)
-            cluster_persons.append(_build_cluster_person(target_pid, False, new_list))
+            state.named_map[target_pid] = False
+            new_list = [ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms, cf.det_score, cf.bbox_ar)]
+            state.faces_by_person[target_pid] = new_list
+            state.cp_index[target_pid] = len(state.cluster_persons)
+            state.cluster_persons.append(_build_cluster_person(target_pid, False, new_list))
         else:
             target_pid = matched
-            lst = faces_by_person.setdefault(target_pid, [])
-            lst.append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms))
-            idx = cp_index[target_pid]
-            cluster_persons[idx] = _build_cluster_person(target_pid, cluster_persons[idx].is_named, lst)
+            lst = state.faces_by_person.setdefault(target_pid, [])
+            lst.append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms, cf.det_score, cf.bbox_ar))
+            idx = state.cp_index[target_pid]
+            state.cluster_persons[idx] = _build_cluster_person(target_pid, state.cluster_persons[idx].is_named, lst)
         conn.execute("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", (target_pid, fid))
     conn.commit()
 
@@ -1081,12 +1113,14 @@ def get_smart_pair_suggestions(
     covers = []
     for pid in pids:
         cfs = by_person[pid]
-        c = compute_weighted_centroid(cfs)
+        core_cfs = [f for f in cfs if f.is_locked or _is_core_eligible(f)]
+        centroid_source = core_cfs if core_cfs else cfs
+        c = compute_weighted_centroid(centroid_source)
         if c is None:
-            c = cfs[0].embedding
+            c = centroid_source[0].embedding
         centroids.append(c)
         sizes.append(len(cfs))
-        best_face = max(cfs, key=lambda f: f.quality_score)
+        best_face = max(centroid_source, key=lambda f: f.quality_score)
         covers.append(best_face.face_id)
 
     mat = np.stack(centroids, axis=0).astype(np.float32)

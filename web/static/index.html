@@ -43,7 +43,15 @@
       color: var(--text);
       display: flex;
       overflow: hidden;
+      -webkit-font-smoothing: antialiased;
     }
+    .ico { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+    .ico-sm { width: 14px; height: 14px; }
+    .ico-lg { width: 22px; height: 22px; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(154,163,178,0.22); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(154,163,178,0.38); }
     .sidebar {
       width: 248px; flex-shrink: 0;
       background: var(--surface);
@@ -57,8 +65,9 @@
       background: linear-gradient(135deg, #2384ff, #6366f1);
       display: grid; place-items: center;
       font-weight: 800; font-size: 16px; color: #fff;
+      box-shadow: 0 6px 20px rgba(35, 132, 255, 0.32);
     }
-    .brand-title { font-size: 17px; font-weight: 700; }
+    .brand-title { font-size: 17px; font-weight: 700; letter-spacing: -0.015em; }
     .brand-sub { font-size: 11px; color: var(--muted); }
     .nav-label {
       font-size: 11px; font-weight: 600; text-transform: uppercase;
@@ -69,6 +78,7 @@
       padding: 10px 12px; border-radius: 14px; color: var(--muted);
       font-size: 14px; font-weight: 500; cursor: pointer; border: none;
       background: transparent; width: 100%; text-align: left;
+      transition: background 0.16s ease, color 0.16s ease, transform 0.12s ease;
     }
     .nav-item:hover { background: var(--surface-2); color: var(--text); }
     .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
@@ -76,25 +86,36 @@
     .nav-badge {
       font-size: 11px; padding: 2px 7px; border-radius: 999px;
       background: var(--surface-3); color: var(--muted); font-weight: 600;
+      font-variant-numeric: tabular-nums;
     }
+    .nav-item.active .nav-badge { background: rgba(35,132,255,0.22); color: var(--accent); }
     .sidebar-footer {
       margin-top: auto; background: var(--surface-2);
       border: 1px solid var(--border); border-radius: 16px;
-      padding: 12px; font-size: 11.5px; color: var(--muted);
-      display: flex; flex-direction: column; gap: 6px;
+      padding: 12px 13px; font-size: 11.5px; color: var(--muted);
+      display: flex; flex-direction: column; gap: 5px; line-height: 1.4;
     }
     .offline-pill { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--green); }
-    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,0.7); }
 
     .main { flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100vh; }
     .topbar {
       display: flex; align-items: center; justify-content: space-between;
-      gap: 14px; padding: 14px 24px; border-bottom: 1px solid var(--border);
+      gap: 14px; padding: 13px 24px; border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      backdrop-filter: blur(14px);
     }
     .search-box {
       flex: 1; max-width: 460px; display: flex; align-items: center; gap: 10px;
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: 999px; padding: 9px 16px;
+      border-radius: 999px; padding: 9px 16px; color: var(--muted);
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .search-box:focus-within {
+      border-color: rgba(35,132,255,0.55);
+      box-shadow: 0 0 0 3px rgba(35,132,255,0.14);
+      color: var(--text);
     }
     .search-box input {
       flex: 1; border: none; outline: none; background: transparent;
@@ -105,11 +126,13 @@
       display: inline-flex; align-items: center; gap: 7px;
       border: 1px solid var(--border); background: var(--surface); color: var(--text);
       padding: 8px 14px; border-radius: 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
     }
-    .btn:hover { background: var(--surface-2); }
-    .btn-primary { background: var(--accent); border-color: transparent; color: #fff; }
-    .btn-primary:hover { background: #1a73e8; }
-    .btn-danger { background: rgba(239,68,68,0.15); border-color: rgba(239,68,68,0.35); color: var(--red); }
+    .btn:hover { background: var(--surface-2); border-color: color-mix(in srgb, var(--text) 18%, transparent); }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary { background: var(--accent); border-color: transparent; color: #fff; box-shadow: 0 4px 14px rgba(35,132,255,0.28); }
+    .btn-primary:hover { background: #1a73e8; border-color: transparent; }
+    .btn-danger { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.32); color: var(--red); }
     .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 10px; }
 
     .content { flex: 1; overflow-y: auto; padding: 20px 24px 96px; }
@@ -117,79 +140,119 @@
       display: flex; align-items: flex-end; justify-content: space-between;
       gap: 16px; flex-wrap: wrap; margin-bottom: 18px;
     }
-    .page-title { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; }
+    .page-title { font-size: 28px; font-weight: 700; letter-spacing: -0.025em; }
     .page-sub { color: var(--muted); font-size: 13.5px; margin-top: 3px; }
     .chip-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .chip {
+      display: inline-flex; align-items: center; gap: 6px;
       border: 1px solid var(--border); background: var(--surface); color: var(--muted);
       padding: 7px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
     }
+    .chip:hover { background: var(--surface-2); color: var(--text); }
     .chip.active { background: var(--accent-soft); border-color: rgba(35,132,255,0.5); color: var(--accent); }
+    .jump-bar {
+      position: sticky; top: -20px; z-index: 20;
+      display: flex; align-items: center; gap: 6px; overflow-x: auto;
+      padding: 10px 0 12px; margin: -4px 0 6px;
+      background: linear-gradient(to bottom, var(--bg) 78%, transparent);
+    }
+    .jump-pill {
+      flex-shrink: 0; border: 1px solid var(--border); background: var(--surface);
+      color: var(--muted); padding: 4px 11px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .jump-pill:hover { background: var(--accent-soft); color: var(--accent); border-color: rgba(35,132,255,0.4); }
 
     .engine-card {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 18px 20px; margin-bottom: 20px;
+      border-radius: var(--radius); padding: 18px 20px; margin-bottom: 22px;
       display: flex; flex-direction: column; gap: 12px;
     }
     .engine-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-    .engine-title { font-size: 16px; font-weight: 700; }
-    .engine-meta { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    .engine-title { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
+    .engine-meta { font-size: 13px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
     .progress-track { width: 100%; height: 7px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
-    .progress-fill { height: 100%; background: linear-gradient(90deg, #2384ff, #22c55e); transition: width 0.25s ease; }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, #2384ff, #22c55e); transition: width 0.3s ease; border-radius: 999px; }
 
     .empty-card {
       background: var(--surface); border: 1px dashed var(--border);
-      border-radius: 24px; padding: 48px 24px; text-align: center;
+      border-radius: 24px; padding: 52px 24px; text-align: center;
       display: flex; flex-direction: column; align-items: center; gap: 12px;
     }
     .empty-card p { color: var(--muted); font-size: 14px; max-width: 460px; }
 
-    .date-header { display: flex; justify-content: space-between; margin: 22px 0 10px; font-size: 15px; font-weight: 700; }
-    .date-header span:last-child { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .date-header { display: flex; justify-content: space-between; margin: 22px 0 10px; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+    .date-header span:last-child { font-size: 12px; color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
     .media-grid { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: 8px; }
     .tile {
       position: relative; aspect-ratio: 1; border-radius: 14px; overflow: hidden;
       background: var(--surface-2); cursor: pointer; border: 2px solid transparent;
+      transition: border-color 0.16s ease, box-shadow 0.18s ease;
     }
-    .tile:hover { border-color: rgba(35,132,255,0.45); }
-    .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .tile:hover { border-color: rgba(35,132,255,0.5); box-shadow: 0 8px 24px rgba(0,0,0,0.32); }
+    .tile img {
+      width: 100%; height: 100%; object-fit: cover; object-position: center 22%;
+      display: block; transition: transform 0.28s ease;
+    }
+    .tile:hover img { transform: scale(1.04); }
     .tile-badge {
       position: absolute; bottom: 7px; right: 7px;
-      background: rgba(0,0,0,0.72); color: #fff; font-size: 11px;
-      font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      display: inline-flex; align-items: center; gap: 4px;
+      background: rgba(0,0,0,0.68); backdrop-filter: blur(6px); color: #fff; font-size: 11px;
+      font-weight: 600; padding: 2px 8px; border-radius: 999px;
     }
-    .tile-fav { position: absolute; bottom: 7px; left: 7px; color: var(--heart); font-size: 14px; }
+    .tile-fav { position: absolute; bottom: 7px; left: 7px; color: var(--heart); font-size: 14px; filter: drop-shadow(0 1px 4px rgba(0,0,0,0.7)); }
 
-    .people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 18px; }
+    .people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 16px; }
     .person-card {
-      background: var(--surface); border: 2px solid var(--border); border-radius: 22px;
+      background: var(--surface); border: 1.5px solid var(--border); border-radius: 22px;
       padding: 16px 12px 14px; display: flex; flex-direction: column;
       align-items: center; text-align: center; cursor: pointer; position: relative;
+      transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
     }
+    .person-card:hover { transform: translateY(-2px); border-color: rgba(35,132,255,0.42); box-shadow: 0 10px 26px rgba(0,0,0,0.28); }
     .person-card.selected { border-color: var(--accent); background: var(--accent-soft); }
     .avatar {
       width: 108px; height: 108px; border-radius: 50%; overflow: hidden;
       margin-bottom: 10px; background: var(--surface-3);
+      box-shadow: 0 4px 16px rgba(0,0,0,0.25);
     }
-    .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .avatar img { width: 100%; height: 100%; object-fit: cover; object-position: center 20%; display: block; transition: transform 0.25s ease; }
+    .person-card:hover .avatar img { transform: scale(1.05); }
     .pin-badge {
       position: absolute; top: 10px; right: 10px; font-size: 11px;
       background: var(--accent); color: #fff; width: 22px; height: 22px;
       border-radius: 50%; display: grid; place-items: center;
+      box-shadow: 0 2px 8px rgba(35,132,255,0.4);
     }
-    .person-name { font-size: 15px; font-weight: 600; }
+    .person-name { font-size: 14.5px; font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .person-name.unnamed { color: var(--muted); font-weight: 500; }
-    .person-count { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .person-card:hover .person-name.unnamed { color: var(--accent); }
+    .person-count { font-size: 12px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
 
-    .smart-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .smart-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 24px; }
     .smart-tile {
       background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
       padding: 16px; display: flex; align-items: center; gap: 14px; cursor: pointer;
+      transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
     }
-    .albums-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 16px; }
-    .album-card { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; overflow: hidden; cursor: pointer; }
+    .smart-tile:hover { transform: translateY(-2px); border-color: rgba(35,132,255,0.4); background: var(--surface-2); }
+    .smart-ico {
+      width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center;
+      background: var(--surface-2); flex-shrink: 0;
+    }
+    .albums-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 16px; }
+    .album-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+      overflow: hidden; cursor: pointer;
+      transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+    .album-card:hover { transform: translateY(-2px); border-color: rgba(35,132,255,0.4); box-shadow: 0 10px 24px rgba(0,0,0,0.28); }
     .album-cover { aspect-ratio: 16/10; background: var(--surface-2); overflow: hidden; }
-    .album-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .album-cover img { width: 100%; height: 100%; object-fit: cover; object-position: center 25%; display: block; transition: transform 0.28s ease; }
+    .album-card:hover .album-cover img { transform: scale(1.04); }
     .album-info { padding: 12px 14px; }
 
     .dup-group { background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 16px; margin-bottom: 16px; }
@@ -305,16 +368,16 @@
       </div>
     </div>
     <div class="nav-label">Library</div>
-    <button class="nav-item active" data-tab="pictures"><span class="nav-left"><span>🖼️</span> Pictures</span><span class="nav-badge" id="badge-pictures">0</span></button>
-    <button class="nav-item" data-tab="people"><span class="nav-left"><span>🙂</span> People</span><span class="nav-badge" id="badge-people">0</span></button>
-    <button class="nav-item" data-tab="albums"><span class="nav-left"><span>📁</span> Albums</span><span class="nav-badge" id="badge-albums">0</span></button>
-    <button class="nav-item" data-tab="cleanup"><span class="nav-left"><span>🧹</span> Smart Cleanup</span></button>
+    <button class="nav-item active" data-tab="pictures"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg> Pictures</span><span class="nav-badge" id="badge-pictures">0</span></button>
+    <button class="nav-item" data-tab="people"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 20c0-3.3 3.1-6 7-6s7 2.7 7 6"/><circle cx="17" cy="9" r="3"/><path d="M22 20c0-2.5-1.8-4.6-4.2-5.4"/></svg> People</span><span class="nav-badge" id="badge-people">0</span></button>
+    <button class="nav-item" data-tab="albums"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg> Albums</span><span class="nav-badge" id="badge-albums">0</span></button>
+    <button class="nav-item" data-tab="cleanup"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8L4 10.7l6.1 1.9L12 18.5l1.9-5.9L20 10.7l-6.1-1.9Z"/><path d="M5 3v4M3 5h4M19 17v4M17 19h4"/></svg> Cleanup</span></button>
     <div class="nav-label">System</div>
-    <button class="nav-item" data-tab="settings"><span class="nav-left"><span>⚙️</span> Folders & Engine</span></button>
+    <button class="nav-item" data-tab="settings"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg> Settings</span></button>
 
     <div class="sidebar-footer">
-      <div class="offline-pill"><span class="dot"></span> 100% Offline • 127.0.0.1</div>
-      <div>SCRFD-10G + AdaFace IR-101 + Flip TTA</div>
+      <div class="offline-pill"><span class="dot"></span> 100% Offline • Local</div>
+      <div id="sidebarEngineText">On-device Face AI</div>
       <div>Original files stay read-only.</div>
     </div>
   </aside>
@@ -322,13 +385,13 @@
   <main class="main">
     <header class="topbar">
       <div class="search-box">
-        <span>🔍</span>
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
         <input id="globalSearch" type="text" placeholder="Search people, files, or albums..." />
       </div>
       <div class="topbar-actions">
-        <button class="btn" id="themeToggle">☀️ Light</button>
-        <button class="btn" id="addFolderTopBtn">+ Add Folder</button>
-        <button class="btn btn-primary" id="topScanBtn">▶ Scan Faces</button>
+        <button class="btn" id="themeToggle">Light</button>
+        <button class="btn" id="addFolderTopBtn"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Add Folder</button>
+        <button class="btn btn-primary" id="topScanBtn">Scan Faces</button>
       </div>
     </header>
     <div class="content" id="viewRoot"></div>
@@ -538,7 +601,7 @@
       const scan = state.overview.scan;
       $("badge-pictures").textContent = prog.total;
       $("badge-people").textContent = prog.people;
-      $("topScanBtn").textContent = scan.running ? "⏸ Pause Scan" : "▶ Scan Faces";
+      $("topScanBtn").textContent = scan.running ? "⏸ Pause Scan" : (prog.pending > 0 ? `Scan (${prog.pending})` : "Synced");
 
       const meta = $("scanMeta");
       if (meta) {
@@ -554,8 +617,9 @@
       }
       const cardBtn = $("cardScanBtn");
       if (cardBtn) {
-        cardBtn.textContent = scan.running ? "⏸ Pause" : "▶ Scan";
-        cardBtn.classList.toggle("btn-primary", !scan.running);
+        const pending = (state.overview && state.overview.progress && state.overview.progress.pending) || 0;
+        cardBtn.textContent = scan.running ? "⏸ Pause" : (pending > 0 ? `▶ Scan (${pending})` : "✓ Synced");
+        cardBtn.classList.toggle("btn-primary", !scan.running && pending > 0);
       }
     }
 
@@ -630,9 +694,14 @@
       $("badge-pictures").textContent = p.total;
       $("badge-people").textContent = p.people;
       document.documentElement.setAttribute("data-theme", s.theme);
-      $("themeToggle").textContent = s.theme === "dark" ? "☀️ Light" : "🌙 Dark";
+      $("themeToggle").textContent = s.theme === "dark" ? "Light" : "Dark";
       const scan = state.overview.scan;
-      $("topScanBtn").textContent = scan.running ? "⏸ Pause Scan" : "▶ Scan Faces";
+      $("topScanBtn").textContent = scan.running ? "⏸ Pause Scan" : (p.pending > 0 ? `Scan (${p.pending})` : "Synced");
+      const footerEl = $("sidebarEngineText");
+      if (footerEl) {
+        const modeLbl = s.recognizer_profile === "extreme_adaface" ? "Max Accuracy" : "Fast Mode";
+        footerEl.textContent = `${modeLbl}${s.flip_tta ? " • Enhanced TTA" : ""}`;
+      }
     }
 
     function updateMergeBar() {
@@ -713,9 +782,13 @@
 
         const renderMediaGridHtml = () => {
           const groups = new Map();
+          const jumpMonths = new Map();
           for (const m of state.mediaItems) {
             if (!groups.has(m.date_label)) groups.set(m.date_label, []);
             groups.get(m.date_label).push(m);
+            const parts = String(m.date_label || "").split(" ");
+            const ym = parts.length === 3 ? `${parts[0]} ${parts[2]}` : m.date_label;
+            if (ym && !jumpMonths.has(ym)) jumpMonths.set(ym, `grp-${m.date_label.replace(/[^a-zA-Z0-9]/g, "-")}`);
           }
           const heading = state.activeAlbum || (state.filterFav ? "Favorites" : state.filterVid ? "Videos" : "Pictures");
           return `
@@ -732,14 +805,19 @@
                 </label>
               </div>
             </div>
+            ${jumpMonths.size > 1 ? `
+              <div class="jump-bar">
+                ${[...jumpMonths.entries()].map(([lbl, anchor]) => `<button class="jump-pill" data-jump="${anchor}">${esc(lbl)}</button>`).join("")}
+              </div>
+            ` : ""}
             ${[...groups.entries()].map(([date, list]) => `
-              <div class="date-header"><span>${esc(date)}</span><span>${list.length}</span></div>
+              <div class="date-header" id="grp-${date.replace(/[^a-zA-Z0-9]/g, "-")}"><span>${esc(date)}</span><span>${list.length}</span></div>
               <div class="media-grid">
                 ${list.map(m => `
                   <div class="tile" data-open="${m.media_id}">
                     <img loading="lazy" src="/thumb/${m.media_id}" alt="${esc(m.file_name)}"/>
                     ${m.is_favorite ? `<span class="tile-fav">♥</span>` : ""}
-                    ${m.is_video ? `<span class="tile-badge">▶ ${fmtDuration(m.duration_ms)}</span>` : (m.face_count ? `<span class="tile-badge">🙂 ${m.face_count}</span>` : "")}
+                    ${m.is_video ? `<span class="tile-badge">▶ ${fmtDuration(m.duration_ms)}</span>` : (m.face_count ? `<span class="tile-badge">${m.face_count}</span>` : "")}
                   </div>
                 `).join("")}
               </div>
@@ -754,6 +832,10 @@
 
         const bindMediaEvents = () => {
           $("colSlider").oninput = e => { state.cols = +e.target.value; document.documentElement.style.setProperty("--cols", state.cols); };
+          root.querySelectorAll("[data-jump]").forEach(el => el.onclick = () => {
+            const target = document.getElementById(el.dataset.jump);
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
           $("clutterChip").onclick = async () => {
             await api("/api/settings", { method: "POST", body: JSON.stringify({ hide_clutter_timeline: !s.hide_clutter_timeline }) });
             await refreshOverview(); render(true);
@@ -981,7 +1063,7 @@
           <div class="engine-card">
             <div class="engine-top">
               <div>
-                <div class="engine-title">Offline Face Engine • ${s.model_mode === "extreme" ? "SCRFD-10G" : "SCRFD-2.5G"} + ${s.recognizer_profile === "extreme_adaface" ? "AdaFace IR-101" : "w600k_mbf"}${s.flip_tta ? " + Flip TTA" : ""}</div>
+                <div class="engine-title">Offline Face Engine • ${s.recognizer_profile === "extreme_adaface" ? "Max Accuracy" : "Fast Mode"}${s.flip_tta ? " • Enhanced TTA" : ""}</div>
                 <div class="engine-meta" id="scanMeta">${esc(statusLine)}</div>
               </div>
               <div style="display:flex;gap:8px">
@@ -1011,10 +1093,10 @@
             <div class="people-grid">
               ${people.map(p => `
                 <div class="person-card ${state.selectedPersons.has(p.person_id) ? "selected" : ""}" data-person="${p.person_id}">
-                  ${p.is_pinned ? `<div class="pin-badge">★</div>` : ""}
+                  ${p.is_pinned ? `<div class="pin-badge"><svg class="ico ico-sm" style="width:12px;height:12px;fill:#fff;stroke:#fff" viewBox="0 0 24 24"><path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1Z"/></svg></div>` : ""}
                   <div class="avatar">${p.cover_face_id ? `<img loading="lazy" src="/face/${p.cover_face_id}" alt="face"/>` : ""}</div>
-                  <div class="person-name ${p.name ? "" : "unnamed"}">${esc(p.name || "Unnamed")}</div>
-                  <div class="person-count">${p.photo_count} items</div>
+                  <div class="person-name ${p.name ? "" : "unnamed"}">${esc(p.name || "Add name")}</div>
+                  <div class="person-count">${p.photo_count} ${p.photo_count === 1 ? "photo" : "photos"}</div>
                 </div>
               `).join("")}
             </div>
@@ -1074,9 +1156,9 @@
         root.innerHTML = `
           <div class="page-header"><div><div class="page-title">Albums</div><div class="page-sub">${data.albums.length} folders indexed in-place</div></div></div>
           <div class="smart-row">
-            <div class="smart-tile" id="smartFav"><div style="font-size:24px;color:var(--heart)">♥</div><div><strong>Favorites</strong><div class="person-count">${data.favorites_count} items</div></div></div>
-            <div class="smart-tile" id="smartVid"><div style="font-size:24px">🎬</div><div><strong>Videos</strong><div class="person-count">${data.videos_count} clips</div></div></div>
-            <div class="smart-tile" id="smartClean"><div style="font-size:24px">🧹</div><div><strong>Smart Cleanup</strong><div class="person-count">dHash duplicates</div></div></div>
+            <div class="smart-tile" id="smartFav"><div class="smart-ico" style="color:var(--heart)"><svg class="ico ico-lg" style="fill:currentColor" viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.3l7.8-7.8 1-1.1a5.5 5.5 0 0 0 0-7.8Z"/></svg></div><div><strong>Favorites</strong><div class="person-count">${data.favorites_count} items</div></div></div>
+            <div class="smart-tile" id="smartVid"><div class="smart-ico" style="color:var(--accent)"><svg class="ico ico-lg" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="m10 9 5 3-5 3V9Z"/></svg></div><div><strong>Videos</strong><div class="person-count">${data.videos_count} clips</div></div></div>
+            <div class="smart-tile" id="smartClean"><div class="smart-ico" style="color:var(--amber)"><svg class="ico ico-lg" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8L4 10.7l6.1 1.9L12 18.5l1.9-5.9L20 10.7l-6.1-1.9Z"/></svg></div><div><strong>Smart Cleanup</strong><div class="person-count">Near duplicates</div></div></div>
           </div>
           <div class="albums-grid">
             ${data.albums.map(a => `

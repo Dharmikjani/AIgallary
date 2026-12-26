@@ -175,6 +175,7 @@ class FaceScanCoordinator(
                 preferences.setLastScanError(msg)
                 _statusMessage.value = null
             } finally {
+                faceEngine.clusteringManager.clearIncrementalCache()
                 _isScanning.value = false
                 _metrics.value = ScanMetrics()
                 FaceScanForegroundService.stop(context)

@@ -8,6 +8,7 @@ import numpy as np
 from config import DB_PATH, active_model_version, ensure_dirs
 
 _LOCK = threading.RLock()
+DB_WRITE_LOCK = _LOCK
 
 
 def connect() -> sqlite3.Connection:

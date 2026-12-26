@@ -103,40 +103,44 @@ class FaceEngine(
         recognizerProfile: RecognizerProfile,
         enableFlipTta: Boolean
     ) {
+        loadMutex.withLock {
+            ensureModelsLoadedLocked(speedMode, recognizerProfile, enableFlipTta)
+        }
+    }
+
+    /** Caller MUST hold [loadMutex]. */
+    private fun ensureModelsLoadedLocked(
+        speedMode: ScanSpeedMode,
+        recognizerProfile: RecognizerProfile,
+        enableFlipTta: Boolean
+    ) {
         val targetDetAsset = speedMode.modelAsset
         val targetEmbKey = "${recognizerProfile.modelAsset}:${recognizerProfile.useBgr}:$enableFlipTta"
-        if (detector != null && loadedDetectorAsset == targetDetAsset &&
-            embedder != null && loadedEmbedderKey == targetEmbKey
-        ) {
-            return
+        if (detector == null || loadedDetectorAsset != targetDetAsset) {
+            detector?.close()
+            detector = null
+            val t0 = SystemClock.elapsedRealtime()
+            val detFile = ensureAssetCopiedToDisk(targetDetAsset)
+            detector = ScrfdDetector(ortEnv, detFile.absolutePath)
+            loadedDetectorAsset = targetDetAsset
+            Log.i(TAG, "Loaded $targetDetAsset (${detFile.length()} B) in ${SystemClock.elapsedRealtime() - t0}ms")
         }
-        loadMutex.withLock {
-            if (detector == null || loadedDetectorAsset != targetDetAsset) {
-                detector?.close()
-                detector = null
-                val t0 = SystemClock.elapsedRealtime()
-                val detFile = ensureAssetCopiedToDisk(targetDetAsset)
-                detector = ScrfdDetector(ortEnv, detFile.absolutePath)
-                loadedDetectorAsset = targetDetAsset
-                Log.i(TAG, "Loaded $targetDetAsset (${detFile.length()} B) in ${SystemClock.elapsedRealtime() - t0}ms")
-            }
-            if (embedder == null || loadedEmbedderKey != targetEmbKey) {
-                embedder?.close()
-                embedder = null
-                val t0 = SystemClock.elapsedRealtime()
-                val embFile = ensureAssetCopiedToDisk(recognizerProfile.modelAsset)
-                embedder = EdgeFaceEmbedder(
-                    env = ortEnv,
-                    modelPath = embFile.absolutePath,
-                    useBgr = recognizerProfile.useBgr,
-                    enableFlipTta = enableFlipTta
-                )
-                loadedEmbedderKey = targetEmbKey
-                Log.i(
-                    TAG,
-                    "Loaded ${recognizerProfile.modelAsset} (${embFile.length()} B, bgr=${recognizerProfile.useBgr}, flipTta=$enableFlipTta, v=${recognizerProfile.modelVersion}) in ${SystemClock.elapsedRealtime() - t0}ms"
-                )
-            }
+        if (embedder == null || loadedEmbedderKey != targetEmbKey) {
+            embedder?.close()
+            embedder = null
+            val t0 = SystemClock.elapsedRealtime()
+            val embFile = ensureAssetCopiedToDisk(recognizerProfile.modelAsset)
+            embedder = EdgeFaceEmbedder(
+                env = ortEnv,
+                modelPath = embFile.absolutePath,
+                useBgr = recognizerProfile.useBgr,
+                enableFlipTta = enableFlipTta
+            )
+            loadedEmbedderKey = targetEmbKey
+            Log.i(
+                TAG,
+                "Loaded ${recognizerProfile.modelAsset} (${embFile.length()} B, bgr=${recognizerProfile.useBgr}, flipTta=$enableFlipTta, v=${recognizerProfile.modelVersion}) in ${SystemClock.elapsedRealtime() - t0}ms"
+            )
         }
     }
 
@@ -253,9 +257,6 @@ class FaceEngine(
     ): List<Long> {
         val modelVersion = recognizerProfile.modelVersion
         val tStart = SystemClock.elapsedRealtime()
-        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
-        val det = detector!!
-        val emb = embedder!!
 
         val retriever = MediaMetadataRetriever()
         val rawFaces = ArrayList<Pair<FaceEntity, FloatArray>>()
@@ -300,16 +301,18 @@ class FaceEngine(
                     }
                     lastProcessedThumb = currThumb
 
-                    rawFaces.addAll(
+                    val frameFaces = loadMutex.withLock {
+                        ensureModelsLoadedLocked(speedMode, recognizerProfile, enableFlipTta)
                         extractFacesFromFrame(
                             rgbImage = rgb,
                             mediaStoreId = media.mediaStoreId,
                             modelVersion = modelVersion,
-                            det = det,
-                            emb = emb,
+                            det = detector!!,
+                            emb = embedder!!,
                             videoTimestampMs = tsMs
                         )
-                    )
+                    }
+                    rawFaces.addAll(frameFaces)
                 } catch (t: Throwable) {
                     Log.w(TAG, "Video frame failed media=${media.mediaStoreId} ts=${tsMs}ms: ${t.message}")
                 } finally {
@@ -526,23 +529,22 @@ class FaceEngine(
             }
         }
 
-        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
-        val det = detector!!
-        val emb = embedder!!
-
         // Preserve other model versions and user-confirmed/manual faces
         val transferCands = loadTransferCandidates(media.mediaStoreId, modelVersion)
         faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
 
         val tWork = SystemClock.elapsedRealtime()
-        val extracted = extractFacesFromFrame(
-            rgbImage = rgbImage,
-            mediaStoreId = media.mediaStoreId,
-            modelVersion = modelVersion,
-            det = det,
-            emb = emb,
-            videoTimestampMs = null
-        )
+        val extracted = loadMutex.withLock {
+            ensureModelsLoadedLocked(speedMode, recognizerProfile, enableFlipTta)
+            extractFacesFromFrame(
+                rgbImage = rgbImage,
+                mediaStoreId = media.mediaStoreId,
+                modelVersion = modelVersion,
+                det = detector!!,
+                emb = embedder!!,
+                videoTimestampMs = null
+            )
+        }
         val newFaces = extracted.map { it.first }
         val insertedIds = insertWithLabelTransfer(newFaces, transferCands)
         val workMs = SystemClock.elapsedRealtime() - tWork
@@ -575,8 +577,6 @@ class FaceEngine(
     ): Long? = withContext(Dispatchers.Default) {
         val rgbImage = ImageDecoder.decodeScaledRgb(context, media.contentUri, maxDim = 1024)
             ?: return@withContext null
-        ensureModelsLoaded(speedMode, recognizerProfile, enableFlipTta)
-        val emb = embedder!!
 
         val l = min(leftNorm, rightNorm).coerceIn(0f, 1f)
         val t = min(topNorm, bottomNorm).coerceIn(0f, 1f)
@@ -590,7 +590,10 @@ class FaceEngine(
             r * rgbImage.width,
             b * rgbImage.height
         )
-        val vector = emb.embed(crop)
+        val vector = loadMutex.withLock {
+            ensureModelsLoadedLocked(speedMode, recognizerProfile, enableFlipTta)
+            embedder!!.embed(crop)
+        }
 
         val personId = targetPersonId ?: personDao.insertPerson(
             PersonEntity(name = newPersonName?.trim()?.takeIf { it.isNotEmpty() })

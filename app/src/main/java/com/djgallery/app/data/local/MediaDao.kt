@@ -174,4 +174,10 @@ interface MediaDao {
 
     @Query("UPDATE media_items SET faceScanStatus = 0, faceScanModelVersion = 0 WHERE isTrashed = 0")
     suspend fun resetAllFaceScans()
+
+    @Query("UPDATE media_items SET faceScanStatus = 0 WHERE isTrashed = 0 AND faceScanStatus = 2 AND isVideo = 1")
+    suspend fun resetSkippedVideos()
+
+    @Query("UPDATE media_items SET faceScanStatus = 0 WHERE isTrashed = 0 AND faceScanStatus = 2 AND isVideo = 0")
+    suspend fun resetSkippedClutter()
 }

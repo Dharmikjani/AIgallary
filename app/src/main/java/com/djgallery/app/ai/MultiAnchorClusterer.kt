@@ -355,19 +355,31 @@ object MultiAnchorClusteringCore {
         if (n <= 1) return seedLabels.copyOf()
 
         val k = min(topK, n - 1)
+        val dim = faces[0].embedding.size
+        // Pack all embeddings into one contiguous FloatArray for cache-friendly dot products at 12k+ scale
+        val flat = FloatArray(n * dim)
+        for (i in 0 until n) {
+            System.arraycopy(faces[i].embedding, 0, flat, i * dim, min(dim, faces[i].embedding.size))
+        }
         val nbrIndices = Array(n) { IntArray(0) }
         val nbrSets = Array<HashSet<Int>>(n) { HashSet() }
         val nbrSims = Array(n) { FloatArray(0) }
 
         for (i in 0 until n) {
-            val ei = faces[i].embedding
+            val baseI = i * dim
             // Collect candidates above snnMinSim (bounded to topK)
             val cands = ArrayList<Pair<Int, Float>>(32)
             for (j in 0 until n) {
                 if (i == j) continue
-                val s = EdgeFaceEmbedder.cosineSimilarity(ei, faces[j].embedding)
-                if (s >= snnMinSim) {
-                    cands.add(j to s)
+                val baseJ = j * dim
+                var dot = 0f
+                var d = 0
+                while (d < dim) {
+                    dot += flat[baseI + d] * flat[baseJ + d]
+                    d++
+                }
+                if (dot >= snnMinSim) {
+                    cands.add(j to dot)
                 }
             }
             cands.sortByDescending { it.second }
@@ -535,6 +547,22 @@ class FaceClusteringManager(
 ) {
     private val mutex = Mutex()
 
+    private class IncrementalClusterCache(
+        val modelVersion: Int,
+        val mediaMeta: MutableMap<Long, MediaClusterMeta>,
+        val personNamedMap: MutableMap<Long, Boolean>,
+        val blockedByFace: MutableMap<Long, Set<Long>>,
+        val facesByPerson: MutableMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>,
+        val clusterPersons: MutableList<MultiAnchorClusteringCore.ClusterPerson>,
+        val cpIndex: MutableMap<Long, Int>
+    )
+
+    private var incCache: IncrementalClusterCache? = null
+
+    fun clearIncrementalCache() {
+        incCache = null
+    }
+
     private data class MediaClusterMeta(
         val isVideo: Boolean,
         val dateTakenMs: Long,
@@ -587,41 +615,59 @@ class FaceClusteringManager(
         withContext(Dispatchers.Default) {
             if (newFaceIds.isEmpty()) return@withContext
             val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
-            val mediaMeta = loadMediaMeta()
-            val allFaces = faceDao.getAllActiveFaces()
-            val decoded = HashMap<Long, MultiAnchorClusteringCore.ClusterFace>(allFaces.size)
-            for (f in allFaces) {
-                val cf = toClusterFace(f, modelVersion, mediaMeta) ?: continue
-                decoded[cf.faceId] = cf
+            val cache = incCache?.takeIf { it.modelVersion == modelVersion } ?: run {
+                val meta = loadMediaMeta().toMutableMap()
+                val allFaces = faceDao.getAllActiveFaces()
+                val constraints = faceDao.getAllNegativeConstraints()
+                    .groupBy({ it.faceId }, { it.blockedPersonId })
+                    .mapValues { it.value.toSet() }
+                    .toMutableMap()
+                val allPersons = personDao.getAllPersons()
+                val named = allPersons.associate { it.personId to (it.name != null) }.toMutableMap()
+                val byPerson = HashMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>()
+                for (f in allFaces) {
+                    val cf = toClusterFace(f, modelVersion, meta) ?: continue
+                    val pid = cf.personId ?: continue
+                    byPerson.getOrPut(pid) { mutableListOf() }.add(cf)
+                }
+                val cps = allPersons.map { p ->
+                    MultiAnchorClusteringCore.buildClusterPerson(
+                        p.personId,
+                        named[p.personId] == true,
+                        byPerson[p.personId].orEmpty()
+                    )
+                }.toMutableList()
+                val idxMap = HashMap<Long, Int>(cps.size * 2)
+                cps.forEachIndexed { idx, cp -> idxMap[cp.personId] = idx }
+                IncrementalClusterCache(modelVersion, meta, named, constraints, byPerson, cps, idxMap)
+                    .also { incCache = it }
             }
 
-            val constraints = faceDao.getAllNegativeConstraints()
-            val blockedByFace = constraints.groupBy({ it.faceId }, { it.blockedPersonId })
-                .mapValues { it.value.toSet() }
-
-            val allPersons = personDao.getAllPersons()
-            val personNamedMap = allPersons.associate { it.personId to (it.name != null) }
-            val facesByPerson = decoded.values.filter { it.personId != null }.groupBy { it.personId!! }
-
-            val clusterPersons = allPersons.map { p ->
-                MultiAnchorClusteringCore.buildClusterPerson(
-                    p.personId,
-                    personNamedMap[p.personId] == true,
-                    facesByPerson[p.personId].orEmpty()
-                )
-            }.toMutableList()
-
-            val updatedPersonFaces = HashMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>()
-            facesByPerson.forEach { (pid, list) -> updatedPersonFaces[pid] = list.toMutableList() }
+            // Load ONLY the newly inserted faces (avoids reloading 12k+ rows every batch!)
+            val fetchedNew = newFaceIds.chunked(SQL_CHUNK_SIZE).flatMap { faceDao.getFacesByIds(it) }
+            val decoded = HashMap<Long, MultiAnchorClusteringCore.ClusterFace>(fetchedNew.size)
+            for (f in fetchedNew) {
+                if (f.mediaStoreId !in cache.mediaMeta) {
+                    mediaDao?.getById(f.mediaStoreId)?.let { m ->
+                        cache.mediaMeta[m.mediaStoreId] = MediaClusterMeta(m.isVideo, m.dateTakenMs, m.width, m.height)
+                    }
+                }
+                val cf = toClusterFace(f, modelVersion, cache.mediaMeta) ?: continue
+                decoded[cf.faceId] = cf
+                val nc = faceDao.getNegativeConstraintsForFace(cf.faceId)
+                if (nc.isNotEmpty()) {
+                    cache.blockedByFace[cf.faceId] = nc.map { it.blockedPersonId }.toSet()
+                }
+            }
 
             for (faceId in newFaceIds) {
                 val cf = decoded[faceId] ?: continue
                 if (cf.isIgnored) continue
 
-                val blocked = blockedByFace[faceId].orEmpty()
+                val blocked = cache.blockedByFace[faceId].orEmpty()
                 val matchedPersonId = MultiAnchorClusteringCore.findBestMatchingPerson(
                     embedding = cf.embedding,
-                    persons = clusterPersons,
+                    persons = cache.clusterPersons,
                     blockedPersonIds = blocked,
                     threshold = cfg.assignThreshold,
                     candMediaStoreId = cf.mediaStoreId,
@@ -634,21 +680,23 @@ class FaceClusteringManager(
 
                 val targetPersonId = matchedPersonId ?: run {
                     val newPid = personDao.insertPerson(PersonEntity())
+                    cache.personNamedMap[newPid] = false
                     val newList = mutableListOf(cf.copy(personId = newPid))
-                    updatedPersonFaces[newPid] = newList
-                    clusterPersons.add(MultiAnchorClusteringCore.buildClusterPerson(newPid, false, newList))
+                    cache.facesByPerson[newPid] = newList
+                    cache.cpIndex[newPid] = cache.clusterPersons.size
+                    cache.clusterPersons.add(MultiAnchorClusteringCore.buildClusterPerson(newPid, false, newList))
                     newPid
                 }
 
                 faceDao.updateFaceAssignment(faceId, targetPersonId, FaceEntity.SOURCE_AUTO)
                 if (matchedPersonId != null) {
-                    val list = updatedPersonFaces.getOrPut(matchedPersonId) { mutableListOf() }
+                    val list = cache.facesByPerson.getOrPut(matchedPersonId) { mutableListOf() }
                     list.add(cf.copy(personId = matchedPersonId))
-                    val idx = clusterPersons.indexOfFirst { it.personId == matchedPersonId }
-                    if (idx >= 0) {
-                        clusterPersons[idx] = MultiAnchorClusteringCore.buildClusterPerson(
+                    val idx = cache.cpIndex[matchedPersonId]
+                    if (idx != null) {
+                        cache.clusterPersons[idx] = MultiAnchorClusteringCore.buildClusterPerson(
                             matchedPersonId,
-                            personNamedMap[matchedPersonId] == true,
+                            cache.personNamedMap[matchedPersonId] == true,
                             list
                         )
                     }
@@ -658,6 +706,7 @@ class FaceClusteringManager(
     }
 
     suspend fun renamePerson(personId: Long, newName: String?) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             val trimmed = newName?.trim()?.takeIf { it.isNotEmpty() }
             personDao.renamePerson(personId, trimmed)
@@ -673,6 +722,7 @@ class FaceClusteringManager(
     }
 
     suspend fun confirmFaces(faceIds: List<Long>) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             for (fid in faceIds) {
                 val f = faceDao.getFaceById(fid) ?: continue
@@ -687,6 +737,7 @@ class FaceClusteringManager(
         strictness: StrictnessLevel,
         modelVersion: Int = FaceEngine.MODEL_VERSION
     ): MergeResult = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
             val toMerge = sourceIds.filter { it != targetId }.distinct()
@@ -758,6 +809,7 @@ class FaceClusteringManager(
         suggestSimilar: Boolean = true,
         modelVersion: Int = FaceEngine.MODEL_VERSION
     ): RejectionResult = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
             val mediaMeta = loadMediaMeta()
@@ -827,6 +879,7 @@ class FaceClusteringManager(
     }
 
     suspend fun undoRejection(snapshot: RejectionUndoSnapshot) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             for (prev in snapshot.previousStates) {
                 faceDao.deleteNegativeConstraint(prev.faceId, snapshot.rejectedPersonId)
@@ -841,6 +894,7 @@ class FaceClusteringManager(
         oldPersonId: Long?,
         newName: String?
     ): Long = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             val trimmed = newName?.trim()?.takeIf { it.isNotEmpty() }
             val newPersonId = personDao.insertPerson(
@@ -866,6 +920,7 @@ class FaceClusteringManager(
         previousPersonId: Long?,
         targetPersonId: Long
     ) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             if (previousPersonId != null && previousPersonId != targetPersonId) {
                 faceDao.insertNegativeConstraint(
@@ -878,16 +933,22 @@ class FaceClusteringManager(
     }
 
     suspend fun ignoreFace(faceId: Long) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             faceDao.setFaceIgnored(faceId, true)
             personDao.deleteEmptyUnnamedPersons()
         }
     }
 
-    suspend fun rejectClusterPair(personA: Long, personB: Long) = mutex.withLock {
+    suspend fun rejectClusterPair(
+        personA: Long,
+        personB: Long,
+        modelVersion: Int = FaceEngine.MODEL_VERSION
+    ) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
-            val facesA = faceDao.getFacesByPerson(personA)
-            val facesB = faceDao.getFacesByPerson(personB)
+            val facesA = faceDao.getFacesByPerson(personA).filter { it.modelVersion == modelVersion }
+            val facesB = faceDao.getFacesByPerson(personB).filter { it.modelVersion == modelVersion }
             for (fa in facesA) {
                 faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fa.faceId, blockedPersonId = personB))
             }
@@ -901,6 +962,7 @@ class FaceClusteringManager(
         strictness: StrictnessLevel,
         modelVersion: Int = FaceEngine.MODEL_VERSION
     ) = mutex.withLock {
+        incCache = null
         withContext(Dispatchers.Default) {
             val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
             val mediaMeta = loadMediaMeta()
@@ -1124,15 +1186,17 @@ class FaceClusteringManager(
             .filter { it.personId != null }
             .groupBy { it.personId!! }
 
-        val pids = byPerson.keys.sortedByDescending { byPerson[it]?.size ?: 0 }.take(300)
+        val pids = byPerson.keys.sortedByDescending { byPerson[it]?.size ?: 0 }.take(600)
         if (pids.size < 2) return@withContext emptyList()
 
         val centroids = HashMap<Long, FloatArray>()
         val covers = HashMap<Long, String?>()
         for (pid in pids) {
             val list = byPerson[pid].orEmpty()
-            MultiAnchorClusteringCore.computeWeightedCentroid(list)?.let { centroids[pid] = it }
-            val best = list.maxByOrNull { it.qualityScore }
+            val coreList = list.filter { it.isLockedAssignment || MultiAnchorClusteringCore.isCoreEligible(it) }
+            val src = if (coreList.isNotEmpty()) coreList else list
+            MultiAnchorClusteringCore.computeWeightedCentroid(src)?.let { centroids[pid] = it }
+            val best = src.maxByOrNull { it.qualityScore }
             covers[pid] = best?.let { mediaUriMap[it.mediaStoreId] }
         }
 

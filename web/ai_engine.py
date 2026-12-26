@@ -1,3 +1,4 @@
+import gc
 import math
 import os
 import threading
@@ -356,10 +357,15 @@ class FaceEngine:
         prof_key = f"{recognizer_profile}:{'tta' if enable_flip_tta else 'notta'}"
         with self._lock:
             if self._detector is None or self._detector_mode != mode:
+                # Release old session before creating a new one so DirectML/CPU RAM does not double
+                self._detector = None
+                gc.collect()
                 det_path = resolve_model_path(DETECTOR_FILES[mode])
                 self._detector = ScrfdDetector(str(det_path), num_threads=self._threads)
                 self._detector_mode = mode
             if self._embedder is None or self._embedder_profile != prof_key:
+                self._embedder = None
+                gc.collect()
                 emb_path = resolve_model_path(prof["filename"])
                 self._embedder = AdaFaceEmbedder(
                     str(emb_path),

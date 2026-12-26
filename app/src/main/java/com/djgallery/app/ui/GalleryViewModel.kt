@@ -59,6 +59,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val prefs = app.preferences
     private val faceDao = app.database.faceDao()
     private val personDao = app.database.personDao()
+    private val mediaDao = app.database.mediaDao()
     private val faceEngine = app.faceEngine
     private val clustering = app.clusteringManager
     private val scanCoordinator = app.faceScanCoordinator
@@ -502,13 +503,25 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun setScanSpeedMode(mode: ScanSpeedMode) = prefs.setScanSpeedMode(mode)
     fun setRecognizerProfile(profile: RecognizerProfile) = prefs.setRecognizerProfile(profile)
     fun setEnableFlipTta(enabled: Boolean) = prefs.setEnableFlipTta(enabled)
-    fun setIncludeVideosInFaceScan(enabled: Boolean) = prefs.setIncludeVideosInFaceScan(enabled)
+    fun setIncludeVideosInFaceScan(enabled: Boolean) {
+        val wasEnabled = settings.value.includeVideosInFaceScan
+        prefs.setIncludeVideosInFaceScan(enabled)
+        if (enabled && !wasEnabled) {
+            viewModelScope.launch { mediaDao.resetSkippedVideos() }
+        }
+    }
     fun setAlbumSortMode(mode: AlbumSortMode) = prefs.setAlbumSortMode(mode)
     fun setMinPhotosForUnnamed(count: Int) = prefs.setMinPhotosForUnnamed(count)
     fun setRequireCharging(requireCharging: Boolean) = prefs.setRequireCharging(requireCharging)
     fun setAutoScanNewPhotos(enabled: Boolean) = prefs.setAutoScanNewPhotos(enabled)
     fun setHideClutterInTimeline(hide: Boolean) = prefs.setHideClutterInTimeline(hide)
-    fun setSkipClutterInFaceScan(skip: Boolean) = prefs.setSkipClutterInFaceScan(skip)
+    fun setSkipClutterInFaceScan(skip: Boolean) {
+        val wasSkipped = settings.value.skipClutterInFaceScan
+        prefs.setSkipClutterInFaceScan(skip)
+        if (!skip && wasSkipped) {
+            viewModelScope.launch { mediaDao.resetSkippedClutter() }
+        }
+    }
     fun setShowHiddenPeople(show: Boolean) = prefs.setShowHiddenPeople(show)
     fun setThemeMode(mode: ThemeMode) = prefs.setThemeMode(mode)
 
@@ -700,7 +713,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun rejectSmartPair(personA: Long, personB: Long) {
         viewModelScope.launch {
-            clustering.rejectClusterPair(personA, personB)
+            clustering.rejectClusterPair(personA, personB, settings.value.recognizerProfile.modelVersion)
             _smartPairQueue.value = _smartPairQueue.value.filterNot {
                 (it.personA == personA && it.personB == personB) ||
                     (it.personA == personB && it.personB == personA)

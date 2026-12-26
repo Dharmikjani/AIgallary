@@ -2,6 +2,7 @@ import mimetypes
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -10,7 +11,7 @@ from typing import Any, List, Optional
 
 import cv2
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 from ai_engine import FaceEngine, load_image_bgr
 from cleanup import compute_dhash, compute_sharpness, group_near_duplicates
 from clusterer import (
+    IncrementalClusterCache,
     assign_new_faces_incremental,
     get_same_photo_duplicates,
     get_smart_pair_suggestions,
@@ -42,6 +44,7 @@ from config import (
     get_recognizer_profile,
 )
 from db import (
+    DB_WRITE_LOCK,
     connect,
     delete_empty_unnamed_persons,
     encode_vec,
@@ -56,6 +59,28 @@ ensure_dirs()
 
 app = FastAPI(title="DJ Gallery Desktop", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+
+
+@app.middleware("http")
+async def localhost_csrf_guard(request: Request, call_next):
+    host = (request.headers.get("host") or "").split(":")[0].strip("[]").lower()
+    if host and host not in {"127.0.0.1", "localhost", "::1", "testserver"}:
+        return JSONResponse(status_code=403, content={"detail": "Forbidden host"})
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        sec_site = (request.headers.get("sec-fetch-site") or "").lower()
+        if sec_site == "cross-site":
+            return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
+        origin = (request.headers.get("origin") or "").lower()
+        if origin and not (
+            origin.startswith("http://127.0.0.1")
+            or origin.startswith("http://localhost")
+            or origin.startswith("https://127.0.0.1")
+            or origin.startswith("https://localhost")
+        ):
+            return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
+    return await call_next(request)
 
 engine = FaceEngine()
 
@@ -163,32 +188,57 @@ class ScanController:
             if self.running:
                 self.message = "Pausing..."
 
-    def start(self) -> bool:
+    def pause_and_wait(self, timeout: float = 15.0) -> bool:
+        self.pause()
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+        with self._lock:
+            return not self.running
+
+    def start(self, auto_refresh: bool = False) -> bool:
         with self._lock:
             if self.running:
                 return False
             self._stop_event.clear()
             self.running = True
             self.last_error = None
-            self.phase = "loading"
-            self.message = "Loading ONNX models..."
+            self.phase = "indexing" if auto_refresh else "loading"
+            self.message = "Refreshing folders..." if auto_refresh else "Loading ONNX models..."
             self.processed = 0
             self.faces_found = 0
             self.photos_per_sec = 0.0
             self.eta_text = None
-            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread = threading.Thread(target=self._run, args=(auto_refresh,), daemon=True)
             self._thread.start()
             return True
 
-    def _run(self) -> None:
+    def _run(self, auto_refresh: bool = False) -> None:
         conn = connect()
         try:
+            if auto_refresh and not self._stop_event.is_set():
+                folder_rows = conn.execute("SELECT folder_id, path FROM folders").fetchall()
+                for fr in folder_rows:
+                    if self._stop_event.is_set():
+                        break
+                    p = Path(fr["path"])
+                    if p.is_dir():
+                        index_folder_files(int(fr["folder_id"]), p)
+                with self._lock:
+                    self.phase = "loading"
+                    self.message = "Loading ONNX models..."
+
+            if self._stop_event.is_set():
+                return
+
             s = get_settings(conn)
             prof_key = s["recognizer_profile"]
             model_ver = active_model_version(prof_key)
             flip_tta = bool(s["flip_tta"])
             det_mode = s["model_mode"]
             engine.ensure_loaded(det_mode, prof_key, flip_tta)
+            inc_cache = IncrementalClusterCache(conn, model_ver)
 
             start_t = time.monotonic()
             total_new_faces = 0
@@ -225,7 +275,7 @@ class ScanController:
                     self.total = processed + pending_count
 
                 batch_new_ids: List[int] = []
-                for row in batch:
+                for batch_idx, row in enumerate(batch):
                     if self._stop_event.is_set():
                         break
                     media_id = int(row["media_id"])
@@ -272,6 +322,16 @@ class ScanController:
                                     "UPDATE media_items SET duration_ms=?, width=?, height=?, dhash=?, sharpness=? WHERE media_id=?",
                                     (dur_ms, vw, vh, dhash, sharp, media_id),
                                 )
+                            elif not extracted:
+                                # Unreadable/unsupported codec video must be flagged as ERROR instead of silently SCANNED
+                                with DB_WRITE_LOCK:
+                                    conn.execute(
+                                        "UPDATE media_items SET face_scan_status = 3, face_scan_model_version = ?, scanned_mtime_sec = ? WHERE media_id = ?",
+                                        (model_ver, mtime, media_id),
+                                    )
+                                    conn.commit()
+                                processed += 1
+                                continue
                         else:
                             img_bgr = load_image_bgr(path, max_dim=1024)
                             if img_bgr is None:
@@ -426,7 +486,7 @@ class ScanController:
                     processed += 1
                     elapsed = max(0.5, time.monotonic() - start_t)
                     pps = processed / elapsed
-                    rem = max(0, pending_count - 1)
+                    rem = max(0, pending_count - (batch_idx + 1))
                     eta = _format_eta(rem, pps)
                     with self._lock:
                         self.processed = processed
@@ -436,13 +496,15 @@ class ScanController:
                         self.message = f"Scanning {row['file_name']}"
 
                 if batch_new_ids and not self._stop_event.is_set():
-                    assign_new_faces_incremental(conn, batch_new_ids, s["strictness"], model_ver)
+                    with DB_WRITE_LOCK:
+                        assign_new_faces_incremental(conn, batch_new_ids, s["strictness"], model_ver, cache=inc_cache)
 
             if total_new_faces > 0 and not self._stop_event.is_set():
                 with self._lock:
                     self.phase = "grouping"
                     self.message = "Clustering faces..."
-                recluster_all(conn, get_settings(conn)["strictness"], model_ver)
+                with DB_WRITE_LOCK:
+                    recluster_all(conn, get_settings(conn)["strictness"], model_ver)
 
             with self._lock:
                 self.phase = "paused" if self._stop_event.is_set() else "idle"
@@ -490,6 +552,11 @@ def _is_clutter_path(path: Path) -> bool:
 
 
 def index_folder_files(folder_id: int, folder_path: Path) -> int:
+    with DB_WRITE_LOCK:
+        return _index_folder_files_impl(folder_id, folder_path)
+
+
+def _index_folder_files_impl(folder_id: int, folder_path: Path) -> int:
     conn = connect()
     added = 0
     try:
@@ -522,7 +589,7 @@ def index_folder_files(folder_id: int, folder_path: Path) -> int:
                     added += 1
                 elif stat.st_mtime > float(existing["mtime_sec"]) + 1.0:
                     conn.execute(
-                        "UPDATE media_items SET size_bytes=?, mtime_sec=?, date_taken_ms=?, face_scan_status=0 WHERE media_id=?",
+                        "UPDATE media_items SET size_bytes=?, mtime_sec=?, date_taken_ms=?, dhash=NULL, sharpness=NULL, face_scan_status=0, face_scan_model_version=0 WHERE media_id=?",
                         (stat.st_size, stat.st_mtime, date_ms, existing["media_id"]),
                     )
         conn.commit()
@@ -655,14 +722,15 @@ def api_overview():
 @app.post("/api/folders/pick")
 def api_pick_folder():
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        chosen = filedialog.askdirectory(title="Select photo/video folder (Read-Only)")
-        root.destroy()
+        # Run tkinter in an isolated subprocess so Tcl never crashes or leaks inside FastAPI threads
+        script = (
+            "import tkinter as tk; from tkinter import filedialog; "
+            "r=tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "p=filedialog.askdirectory(title='Select photo/video folder (Read-Only)'); "
+            "r.destroy(); print(p or '', end='')"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=180)
+        chosen = (proc.stdout or "").strip()
         if not chosen:
             return {"cancelled": True, "path": None}
         return {"cancelled": False, "path": os.path.normpath(chosen)}
@@ -724,28 +792,28 @@ def api_refresh_folders():
 
 @app.post("/api/scan/start")
 def api_scan_start(payload: Optional[ScanStartIn] = None):
-    added_items = 0
-    conn = connect()
-    try:
-        if payload is not None:
-            if payload.recognizer_profile in RECOGNIZER_PROFILES:
-                set_setting(conn, "recognizer_profile", payload.recognizer_profile)
-            if payload.model_mode in ("extreme", "balanced"):
-                set_setting(conn, "model_mode", payload.model_mode)
-            if payload.flip_tta is not None:
-                set_setting(conn, "flip_tta", payload.flip_tta)
-            if payload.include_videos is not None:
-                set_setting(conn, "include_videos", payload.include_videos)
-        # Auto-refresh folders so newly added files/extensions are picked up before scanning
-        folder_rows = conn.execute("SELECT folder_id, path FROM folders").fetchall()
-    finally:
-        conn.close()
-    for r in folder_rows:
-        p = Path(r["path"])
-        if p.is_dir():
-            added_items += index_folder_files(int(r["folder_id"]), p)
-    started = scanner.start()
-    return {"started": started, "added_items": added_items, "scan": scanner.status()}
+    if scanner.status()["running"]:
+        return {"started": False, "added_items": 0, "scan": scanner.status()}
+    if payload is not None:
+        with DB_WRITE_LOCK:
+            conn = connect()
+            try:
+                prev = get_settings(conn)
+                if payload.recognizer_profile in RECOGNIZER_PROFILES:
+                    set_setting(conn, "recognizer_profile", payload.recognizer_profile)
+                if payload.model_mode in ("extreme", "balanced"):
+                    set_setting(conn, "model_mode", payload.model_mode)
+                if payload.flip_tta is not None:
+                    set_setting(conn, "flip_tta", payload.flip_tta)
+                if payload.include_videos is not None:
+                    if payload.include_videos and not prev["include_videos"]:
+                        conn.execute("UPDATE media_items SET face_scan_status = 0 WHERE face_scan_status = 2 AND is_video = 1")
+                        conn.commit()
+                    set_setting(conn, "include_videos", payload.include_videos)
+            finally:
+                conn.close()
+    started = scanner.start(auto_refresh=True)
+    return {"started": started, "added_items": 0, "scan": scanner.status()}
 
 
 @app.post("/api/scan/pause")
@@ -756,37 +824,50 @@ def api_scan_pause():
 
 @app.post("/api/scan/rescan")
 def api_scan_rescan():
-    scanner.pause()
-    conn = connect()
-    try:
-        conn.execute("UPDATE media_items SET face_scan_status = 0, face_scan_model_version = 0")
-        conn.commit()
-    finally:
-        conn.close()
-    scanner.start()
+    stopped = scanner.pause_and_wait(timeout=15.0)
+    if not stopped:
+        raise HTTPException(status_code=409, detail="Active scan did not stop in time; please try again.")
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            conn.execute("UPDATE media_items SET face_scan_status = 0, face_scan_model_version = 0")
+            conn.commit()
+        finally:
+            conn.close()
+    scanner.start(auto_refresh=True)
     return {"ok": True}
 
 
 @app.post("/api/recluster")
 def api_recluster():
-    conn = connect()
-    try:
-        s = get_settings(conn)
-        recluster_all(conn, s["strictness"], active_model_version(s["recognizer_profile"]))
-        return {"ok": True, "strictness": s["strictness"]}
-    finally:
-        conn.close()
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before re-clustering.")
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            s = get_settings(conn)
+            recluster_all(conn, s["strictness"], active_model_version(s["recognizer_profile"]))
+            return {"ok": True, "strictness": s["strictness"]}
+        finally:
+            conn.close()
 
 
 @app.post("/api/settings")
 def api_update_settings(payload: SettingsIn):
-    conn = connect()
-    try:
-        for k, v in payload.model_dump(exclude_none=True).items():
-            set_setting(conn, k, v)
-        return get_settings(conn)
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            prev = get_settings(conn)
+            updates = payload.model_dump(exclude_none=True)
+            if updates.get("include_videos") is True and not prev["include_videos"]:
+                conn.execute("UPDATE media_items SET face_scan_status = 0 WHERE face_scan_status = 2 AND is_video = 1")
+            if updates.get("skip_clutter") is False and prev["skip_clutter"]:
+                conn.execute("UPDATE media_items SET face_scan_status = 0 WHERE face_scan_status = 2 AND is_clutter = 1")
+            for k, v in updates.items():
+                set_setting(conn, k, v)
+            return get_settings(conn)
+        finally:
+            conn.close()
 
 
 @app.get("/api/media")
@@ -812,25 +893,26 @@ def api_media(
             clauses.append("m.is_video = 1")
         if hide_clutter:
             clauses.append("m.is_clutter = 0")
+        model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
         if q:
             like = f"%{q.strip()}%"
             clauses.append(
                 "(m.file_name LIKE ? OR m.album_name LIKE ? OR EXISTS ("
                 "SELECT 1 FROM faces fx INNER JOIN persons px ON px.person_id = fx.person_id "
-                "WHERE fx.media_id = m.media_id AND fx.is_ignored = 0 AND px.name LIKE ?))"
+                "WHERE fx.media_id = m.media_id AND fx.is_ignored = 0 AND fx.model_version = ? AND px.name LIKE ?))"
             )
-            params.extend([like, like, like])
+            params.extend([like, like, model_ver, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         total = conn.execute(f"SELECT COUNT(*) FROM media_items m {where}", params).fetchone()[0]
         sql = f"""
             SELECT m.*,
-                   (SELECT COUNT(*) FROM faces f WHERE f.media_id = m.media_id AND f.is_ignored = 0) AS face_count
+                   (SELECT COUNT(*) FROM faces f WHERE f.media_id = m.media_id AND f.is_ignored = 0 AND f.model_version = ?) AS face_count
             FROM media_items m
             {where}
             ORDER BY m.date_taken_ms DESC, m.media_id DESC
             LIMIT ? OFFSET ?
         """
-        rows = conn.execute(sql, [*params, limit, offset]).fetchall()
+        rows = conn.execute(sql, [model_ver, *params, limit, offset]).fetchall()
         out = []
         for r in rows:
             dt = datetime.fromtimestamp(r["date_taken_ms"] / 1000.0)
@@ -881,6 +963,7 @@ def api_toggle_favorite(media_id: int):
 def api_media_faces(media_id: int):
     conn = connect()
     try:
+        model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
         rows = conn.execute(
             """
             SELECT f.face_id, f.media_id, f.left_norm, f.top_norm, f.right_norm, f.bottom_norm,
@@ -888,10 +971,10 @@ def api_media_faces(media_id: int):
                    f.video_timestamp_ms, p.name AS person_name
             FROM faces f
             LEFT JOIN persons p ON p.person_id = f.person_id
-            WHERE f.media_id = ? AND f.is_ignored = 0
+            WHERE f.media_id = ? AND f.is_ignored = 0 AND f.model_version = ?
             ORDER BY f.video_timestamp_ms ASC, f.left_norm ASC
             """,
-            (media_id,),
+            (media_id, model_ver),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -933,6 +1016,7 @@ def api_people(
 ):
     conn = connect()
     try:
+        model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
         min_count = 2 if hide_single else 1
         order_sql = {
             "name": "p.is_pinned DESC, (p.name IS NULL) ASC, LOWER(COALESCE(p.name, '')) ASC, photo_count DESC",
@@ -944,17 +1028,17 @@ def api_people(
             SELECT p.person_id, p.name, p.is_hidden, p.is_pinned,
                    COUNT(DISTINCT f.media_id) AS photo_count,
                    COALESCE(
-                       (SELECT f2.face_id FROM faces f2 WHERE f2.face_id = p.cover_face_id AND f2.person_id = p.person_id AND f2.is_ignored = 0 LIMIT 1),
-                       (SELECT f3.face_id FROM faces f3 WHERE f3.person_id = p.person_id AND f3.is_ignored = 0 ORDER BY f3.quality_score DESC LIMIT 1)
+                       (SELECT f2.face_id FROM faces f2 WHERE f2.face_id = p.cover_face_id AND f2.person_id = p.person_id AND f2.is_ignored = 0 AND f2.model_version = ? LIMIT 1),
+                       (SELECT f3.face_id FROM faces f3 WHERE f3.person_id = p.person_id AND f3.is_ignored = 0 AND f3.model_version = ? ORDER BY f3.quality_score DESC LIMIT 1)
                    ) AS cover_face_id
             FROM persons p
-            INNER JOIN faces f ON f.person_id = p.person_id AND f.is_ignored = 0
+            INNER JOIN faces f ON f.person_id = p.person_id AND f.is_ignored = 0 AND f.model_version = ?
             {hidden_sql}
             GROUP BY p.person_id
             HAVING photo_count >= ? OR p.name IS NOT NULL
             ORDER BY {order_sql}
             """,
-            (min_count,),
+            (model_ver, model_ver, model_ver, min_count),
         ).fetchall()
         out = [dict(r) for r in rows]
         if q:
@@ -969,18 +1053,20 @@ def api_people(
 def api_single_review():
     conn = connect()
     try:
+        model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
         rows = conn.execute(
             """
             SELECT p.person_id, p.name, COUNT(DISTINCT f.media_id) AS photo_count,
                    MAX(f.face_id) AS cover_face_id
             FROM persons p
-            INNER JOIN faces f ON f.person_id = p.person_id AND f.is_ignored = 0
+            INNER JOIN faces f ON f.person_id = p.person_id AND f.is_ignored = 0 AND f.model_version = ?
             WHERE p.is_hidden = 0 AND p.name IS NULL
             GROUP BY p.person_id
             HAVING photo_count = 1
             ORDER BY p.created_at_ms DESC
             LIMIT 120
-            """
+            """,
+            (model_ver,),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -1001,14 +1087,18 @@ def api_same_photo_review():
 def api_confirm_faces(payload: IgnoreIn):
     if not payload.face_ids:
         raise HTTPException(status_code=400, detail="No faces specified")
-    conn = connect()
-    try:
-        for fid in payload.face_ids:
-            conn.execute("UPDATE faces SET assignment_source = 1 WHERE face_id = ?", (fid,))
-        conn.commit()
-        return {"ok": True, "count": len(payload.face_ids)}
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            for fid in payload.face_ids:
+                conn.execute(
+                    "UPDATE faces SET assignment_source = 1 WHERE face_id = ? AND person_id IS NOT NULL",
+                    (fid,),
+                )
+            conn.commit()
+            return {"ok": True, "count": len(payload.face_ids)}
+        finally:
+            conn.close()
 
 
 @app.get("/api/people/pair-review")
@@ -1025,12 +1115,13 @@ def api_pair_review():
 
 @app.post("/api/people/pair-reject")
 def api_pair_reject(payload: PairRejectIn):
-    conn = connect()
-    try:
-        reject_cluster_pair(conn, payload.person_a, payload.person_b)
-        return {"ok": True}
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            reject_cluster_pair(conn, payload.person_a, payload.person_b)
+            return {"ok": True}
+        finally:
+            conn.close()
 
 
 @app.get("/api/people/{person_id}")
@@ -1040,17 +1131,18 @@ def api_person_detail(person_id: int):
         p = conn.execute("SELECT * FROM persons WHERE person_id = ?", (person_id,)).fetchone()
         if not p:
             raise HTTPException(status_code=404, detail="Person not found")
+        model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
         rows = conn.execute(
             """
             SELECT m.*,
                    f.face_id, f.video_timestamp_ms, f.quality_score, f.assignment_source
             FROM faces f
             INNER JOIN media_items m ON m.media_id = f.media_id
-            WHERE f.person_id = ? AND f.is_ignored = 0
+            WHERE f.person_id = ? AND f.is_ignored = 0 AND f.model_version = ?
             GROUP BY m.media_id
             ORDER BY m.date_taken_ms DESC
             """,
-            (person_id,),
+            (person_id, model_ver),
         ).fetchall()
         items = []
         for r in rows:
@@ -1076,16 +1168,17 @@ def api_person_detail(person_id: int):
 
 @app.post("/api/people/{person_id}/rename")
 def api_rename_person(person_id: int, payload: RenameIn):
-    conn = connect()
-    try:
-        clean = payload.name.strip() if payload.name else None
-        if clean == "":
-            clean = None
-        conn.execute("UPDATE persons SET name = ? WHERE person_id = ?", (clean, person_id))
-        conn.commit()
-        return {"ok": True, "name": clean}
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            clean = payload.name.strip() if payload.name else None
+            if clean == "":
+                clean = None
+            conn.execute("UPDATE persons SET name = ? WHERE person_id = ?", (clean, person_id))
+            conn.commit()
+            return {"ok": True, "name": clean}
+        finally:
+            conn.close()
 
 
 @app.post("/api/people/{person_id}/pin")
@@ -1140,65 +1233,68 @@ def api_set_cover(person_id: int, payload: CoverIn):
 
 @app.post("/api/faces/reassign")
 def api_reassign_face(payload: ReassignIn):
-    conn = connect()
-    try:
-        target_id = payload.target_person_id
-        if target_id is None:
-            clean = payload.new_name.strip() if payload.new_name else None
-            cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (?, ?)", (clean or None, now_ms()))
-            target_id = int(cur.lastrowid)
-        if payload.previous_person_id is not None and payload.previous_person_id != target_id:
-            conn.execute(
-                "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
-                (payload.face_id, payload.previous_person_id),
-            )
-        conn.execute("UPDATE faces SET person_id = ?, assignment_source = 1 WHERE face_id = ?", (target_id, payload.face_id))
-        delete_empty_unnamed_persons(conn)
-        conn.commit()
-        return {"ok": True, "person_id": target_id}
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            target_id = payload.target_person_id
+            if target_id is None:
+                clean = payload.new_name.strip() if payload.new_name else None
+                cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (?, ?)", (clean or None, now_ms()))
+                target_id = int(cur.lastrowid)
+            if payload.previous_person_id is not None and payload.previous_person_id != target_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
+                    (payload.face_id, payload.previous_person_id),
+                )
+            conn.execute("UPDATE faces SET person_id = ?, assignment_source = 1 WHERE face_id = ?", (target_id, payload.face_id))
+            delete_empty_unnamed_persons(conn)
+            conn.commit()
+            return {"ok": True, "person_id": target_id}
+        finally:
+            conn.close()
 
 
 @app.post("/api/faces/split")
 def api_split_faces(payload: SplitIn):
     if not payload.face_ids:
         raise HTTPException(status_code=400, detail="No faces specified")
-    conn = connect()
-    try:
-        clean = payload.new_name.strip() if payload.new_name else None
-        cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (?, ?)", (clean or None, now_ms()))
-        new_pid = int(cur.lastrowid)
-        for fid in payload.face_ids:
-            if payload.old_person_id is not None:
-                conn.execute(
-                    "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
-                    (fid, payload.old_person_id),
-                )
-            conn.execute("UPDATE faces SET person_id = ?, assignment_source = 1 WHERE face_id = ?", (new_pid, fid))
-        delete_empty_unnamed_persons(conn)
-        conn.commit()
-        return {"ok": True, "person_id": new_pid, "count": len(payload.face_ids)}
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            clean = payload.new_name.strip() if payload.new_name else None
+            cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (?, ?)", (clean or None, now_ms()))
+            new_pid = int(cur.lastrowid)
+            for fid in payload.face_ids:
+                if payload.old_person_id is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
+                        (fid, payload.old_person_id),
+                    )
+                conn.execute("UPDATE faces SET person_id = ?, assignment_source = 1 WHERE face_id = ?", (new_pid, fid))
+            delete_empty_unnamed_persons(conn)
+            conn.commit()
+            return {"ok": True, "person_id": new_pid, "count": len(payload.face_ids)}
+        finally:
+            conn.close()
 
 
 @app.post("/api/faces/ignore")
 def api_ignore_faces(payload: IgnoreIn):
     if not payload.face_ids:
         raise HTTPException(status_code=400, detail="No faces specified")
-    conn = connect()
-    try:
-        for fid in payload.face_ids:
-            conn.execute(
-                "UPDATE faces SET is_ignored = 1, person_id = NULL WHERE face_id = ?",
-                (fid,),
-            )
-        delete_empty_unnamed_persons(conn)
-        conn.commit()
-        return {"ok": True, "count": len(payload.face_ids)}
-    finally:
-        conn.close()
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            for fid in payload.face_ids:
+                conn.execute(
+                    "UPDATE faces SET is_ignored = 1, person_id = NULL WHERE face_id = ?",
+                    (fid,),
+                )
+            delete_empty_unnamed_persons(conn)
+            conn.commit()
+            return {"ok": True, "count": len(payload.face_ids)}
+        finally:
+            conn.close()
 
 
 @app.post("/api/media/{media_id}/reveal")
@@ -1219,41 +1315,50 @@ def api_reveal_media(media_id: int):
 
 @app.post("/api/people/merge")
 def api_merge_people(payload: MergeIn):
-    conn = connect()
-    try:
-        s = get_settings(conn)
-        return merge_persons(
-            conn, payload.source_ids, payload.target_id, s["strictness"], active_model_version(s["recognizer_profile"])
-        )
-    finally:
-        conn.close()
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before merging people.")
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            s = get_settings(conn)
+            return merge_persons(
+                conn, payload.source_ids, payload.target_id, s["strictness"], active_model_version(s["recognizer_profile"])
+            )
+        finally:
+            conn.close()
 
 
 @app.post("/api/faces/reject")
 def api_reject_faces(payload: RejectIn):
-    conn = connect()
-    try:
-        s = get_settings(conn)
-        return reject_faces_from_person(
-            conn,
-            payload.face_ids,
-            payload.person_id,
-            s["strictness"],
-            active_model_version(s["recognizer_profile"]),
-            payload.suggest_similar,
-        )
-    finally:
-        conn.close()
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before rejecting faces.")
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            s = get_settings(conn)
+            return reject_faces_from_person(
+                conn,
+                payload.face_ids,
+                payload.person_id,
+                s["strictness"],
+                active_model_version(s["recognizer_profile"]),
+                payload.suggest_similar,
+            )
+        finally:
+            conn.close()
 
 
 @app.post("/api/faces/undo")
 def api_undo_reject(payload: UndoIn):
-    conn = connect()
-    try:
-        undo_rejection(conn, payload.snapshot)
-        return {"ok": True}
-    finally:
-        conn.close()
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before undoing.")
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            undo_rejection(conn, payload.snapshot)
+            return {"ok": True}
+        finally:
+            conn.close()
 
 
 @app.get("/api/cleanup")
@@ -1305,19 +1410,21 @@ def api_export_curation():
             """
         ).fetchall()
 
+        # Batch-load all negative constraints once to eliminate N+1 SQL queries on large libraries
+        blocked_by_face: dict[int, list[str]] = {}
+        for br in conn.execute(
+            """
+            SELECT nc.face_id, p.name
+            FROM negative_constraints nc
+            INNER JOIN persons p ON p.person_id = nc.blocked_person_id
+            WHERE p.name IS NOT NULL
+            """
+        ).fetchall():
+            blocked_by_face.setdefault(int(br["face_id"]), []).append(str(br["name"]))
+
         labels_out = []
         for fr in face_rows:
-            blocked_names = [
-                str(br["name"])
-                for br in conn.execute(
-                    """
-                    SELECT p.name FROM negative_constraints nc
-                    INNER JOIN persons p ON p.person_id = nc.blocked_person_id
-                    WHERE nc.face_id = ? AND p.name IS NOT NULL
-                    """,
-                    (int(fr["face_id"]),),
-                ).fetchall()
-            ]
+            blocked_names = blocked_by_face.get(int(fr["face_id"]), [])
             if not fr["person_name"] and not blocked_names and not fr["is_ignored"] and fr["assignment_source"] == 0:
                 continue
             labels_out.append({
@@ -1351,6 +1458,13 @@ def api_export_curation():
 @app.post("/api/curation/import")
 def api_import_curation(payload: dict[str, Any]):
     """Restore exported curation JSON onto matching media items (durable match by dhash+size or file_name+size)."""
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before importing curation backup.")
+    with DB_WRITE_LOCK:
+        return _import_curation_impl(payload)
+
+
+def _import_curation_impl(payload: dict[str, Any]):
     conn = connect()
     try:
         persons_in = payload.get("persons") or []
