@@ -202,7 +202,11 @@ class FaceEngine(
             // Drop tiny low-confidence background faces BEFORE alignment/embedding to save CPU
             if (minDim < 28f && d.score < 0.58f) continue
 
-            val aligned = FaceAligner.alignFace(rgbImage, d.keypoints)
+            val (aligned, effScore, effKps) = if (videoTimestampMs == null && (boxW / max(1f, boxH)) > SIDEWAYS_AR_RETRY_THRESH) {
+                retrySidewaysAlign(rgbImage, d, det)
+            } else {
+                Triple(FaceAligner.alignFace(rgbImage, d.keypoints), d.score, d.keypoints)
+            }
             val sharpness = FaceAligner.computeLaplacianSharpness(aligned)
             // Drop extreme smeared/unrecognizable blobs before expensive embedding (variance < 12 / 400)
             if (sharpness < 0.03f && minDim < 42f) continue
@@ -211,8 +215,8 @@ class FaceEngine(
                 alignedFace = aligned,
                 faceWidthPx = boxW,
                 faceHeightPx = boxH,
-                detScore = d.score,
-                keypointsPx = d.keypoints,
+                detScore = effScore,
+                keypointsPx = effKps,
                 precomputedSharpness = sharpness
             )
             val vector = emb.embed(aligned)
@@ -234,7 +238,7 @@ class FaceEngine(
                 mouthLeftY = (kp[3].y / h).coerceIn(0f, 1f),
                 mouthRightX = (kp[4].x / w).coerceIn(0f, 1f),
                 mouthRightY = (kp[4].y / h).coerceIn(0f, 1f),
-                detScore = d.score,
+                detScore = effScore,
                 qualityScore = quality,
                 embedding = EmbeddingCodec.encode(vector),
                 personId = null,
@@ -247,6 +251,75 @@ class FaceEngine(
             results.add(entity to vector)
         }
         return results
+    }
+
+    /**
+     * Rotates a padded local crop ±90° for unusually wide/horizontal detections (ar > 1.25)
+     * so sideways or lying faces align upright instead of producing out-of-distribution vectors.
+     */
+    private fun retrySidewaysAlign(
+        rgbImage: RgbImageBuffer,
+        det: DetectedFace,
+        detector: ScrfdDetector
+    ): Triple<RgbImageBuffer, Float, List<FacePoint>> {
+        val defaultAligned = FaceAligner.alignFace(rgbImage, det.keypoints)
+        val iw = rgbImage.width
+        val ih = rgbImage.height
+        val bw = max(1f, det.right - det.left)
+        val bh = max(1f, det.bottom - det.top)
+        val cx = (det.left + det.right) * 0.5f
+        val cy = (det.top + det.bottom) * 0.5f
+        val side = max(bw, bh) * 1.9f
+        val x1 = (cx - side * 0.5f).roundToInt().coerceIn(0, iw - 1)
+        val y1 = (cy - side * 0.5f).roundToInt().coerceIn(0, ih - 1)
+        val x2 = (cx + side * 0.5f).roundToInt().coerceIn(x1 + 1, iw)
+        val y2 = (cy + side * 0.5f).roundToInt().coerceIn(y1 + 1, ih)
+        val pw = x2 - x1
+        val ph = y2 - y1
+        if (min(pw, ph) < 32) return Triple(defaultAligned, det.score, det.keypoints)
+
+        val patch = IntArray(pw * ph)
+        for (row in 0 until ph) {
+            System.arraycopy(rgbImage.argbPixels, (y1 + row) * iw + x1, patch, row * pw, pw)
+        }
+
+        var bestAligned = defaultAligned
+        var bestScore = det.score
+        var bestKps = det.keypoints
+        var upgraded = false
+        for (clockwise in booleanArrayOf(true, false)) {
+            val rotated = rotatePatch90(patch, pw, ph, clockwise)
+            val cands = detector.detect(rotated, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
+            val top = cands.firstOrNull() ?: continue
+            val rar = max(1f, top.right - top.left) / max(1f, top.bottom - top.top)
+            if (rar <= 1.15f && top.score >= max(0.50f, det.score - 0.05f)) {
+                if (!upgraded || top.score > bestScore) {
+                    bestAligned = FaceAligner.alignFace(rotated, top.keypoints)
+                    bestScore = top.score
+                    bestKps = top.keypoints
+                    upgraded = true
+                }
+            }
+        }
+        return Triple(bestAligned, bestScore, bestKps)
+    }
+
+    private fun rotatePatch90(src: IntArray, w: Int, h: Int, clockwise: Boolean): RgbImageBuffer {
+        val dst = IntArray(w * h)
+        if (clockwise) {
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    dst[x * h + (h - 1 - y)] = src[y * w + x]
+                }
+            }
+        } else {
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    dst[(w - 1 - x) * h + y] = src[y * w + x]
+                }
+            }
+        }
+        return RgbImageBuffer(h, w, dst)
     }
 
     private suspend fun processVideoMedia(
@@ -641,6 +714,7 @@ class FaceEngine(
         const val VIDEO_DEDUP_SIM = 0.62f
         const val VIDEO_STATIC_DIFF_THRESHOLD = 6.0f
         const val TRANSFER_IOU_THRESHOLD = 0.65f
+        const val SIDEWAYS_AR_RETRY_THRESH = 1.25f
 
         fun boxIou(
             aLeft: Float, aTop: Float, aRight: Float, aBottom: Float,

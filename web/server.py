@@ -657,6 +657,10 @@ class ScanStartIn(BaseModel):
     include_videos: Optional[bool] = None
 
 
+class TrashIn(BaseModel):
+    media_ids: List[int]
+
+
 class SettingsIn(BaseModel):
     strictness: Optional[str] = None
     model_mode: Optional[str] = None
@@ -877,6 +881,7 @@ def api_media(
     video: Optional[bool] = None,
     hide_clutter: bool = False,
     q: Optional[str] = None,
+    person_ids: Optional[str] = None,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=200, le=1000),
 ):
@@ -894,6 +899,13 @@ def api_media(
         if hide_clutter:
             clauses.append("m.is_clutter = 0")
         model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
+        if person_ids:
+            parsed_pids = sorted({int(x.strip()) for x in person_ids.split(",") if x.strip().isdigit()})
+            for pid in parsed_pids:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM faces fp WHERE fp.media_id = m.media_id AND fp.is_ignored = 0 AND fp.model_version = ? AND fp.person_id = ?)"
+                )
+                params.extend([model_ver, pid])
         if q:
             like = f"%{q.strip()}%"
             clauses.append(
@@ -1311,6 +1323,86 @@ def api_reveal_media(media_id: int):
         return {"ok": True}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+def _move_to_recycle_bin(path: str) -> None:
+    """Safely send a file to the Windows Recycle Bin (never permanently deletes)."""
+    norm = os.path.normpath(path)
+    if sys.platform != "win32":
+        raise RuntimeError("Recycle Bin move is only supported on Windows.")
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", wintypes.WORD),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_NOERRORUI = 0x0400
+
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = norm + "\0\0"
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0 or op.fAnyOperationsAborted:
+        raise RuntimeError(f"SHFileOperationW failed (code={rc})")
+
+
+@app.post("/api/media/trash")
+def api_trash_media(payload: TrashIn):
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before moving files to Recycle Bin.")
+    if not payload.media_ids:
+        raise HTTPException(status_code=400, detail="No media IDs specified")
+    trashed = 0
+    errors: list[str] = []
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            for mid in sorted({int(x) for x in payload.media_ids}):
+                row = conn.execute("SELECT path FROM media_items WHERE media_id = ?", (mid,)).fetchone()
+                if not row:
+                    continue
+                fpath = row["path"]
+                if os.path.isfile(fpath):
+                    try:
+                        _move_to_recycle_bin(fpath)
+                    except Exception as exc:
+                        errors.append(f"{os.path.basename(fpath)}: {exc}")
+                        continue
+                face_ids = [int(r["face_id"]) for r in conn.execute("SELECT face_id FROM faces WHERE media_id = ?", (mid,)).fetchall()]
+                conn.execute("DELETE FROM media_items WHERE media_id = ?", (mid,))
+                tp = THUMBS_DIR / f"{mid}.jpg"
+                if tp.is_file():
+                    try:
+                        tp.unlink()
+                    except OSError:
+                        pass
+                for fid in face_ids:
+                    cp = FACE_CROPS_DIR / f"{fid}.jpg"
+                    if cp.is_file():
+                        try:
+                            cp.unlink()
+                        except OSError:
+                            pass
+                trashed += 1
+            delete_empty_unnamed_persons(conn)
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": len(errors) == 0, "trashed": trashed, "errors": errors}
 
 
 @app.post("/api/people/merge")

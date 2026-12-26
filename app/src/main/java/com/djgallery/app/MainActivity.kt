@@ -98,6 +98,7 @@ private sealed interface AppOverlayRoute {
 
 private sealed interface AlbumKind {
     data class Bucket(val bucketId: Long) : AlbumKind
+    data class Together(val personIds: List<Long>) : AlbumKind
     data object Favorites : AlbumKind
     data object Videos : AlbumKind
     data object Trash : AlbumKind
@@ -405,6 +406,12 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     },
                                     onMergePeople = viewModel::mergePersons,
                                     onOpenSettings = { showSettings = true },
+                                    onShowTogether = { ids ->
+                                        backStack = backStack + AppOverlayRoute.Album(
+                                            "Photos Together",
+                                            AlbumKind.Together(ids)
+                                        )
+                                    },
                                     samePhotoDuplicates = viewModel.samePhotoDuplicates.collectAsStateWithLifecycle().value,
                                     smartPairQueue = viewModel.smartPairQueue.collectAsStateWithLifecycle().value,
                                     onOpenSamePhotoReview = viewModel::refreshSamePhotoDuplicates,
@@ -422,6 +429,11 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                         val albumMedia = when (val kind = overlay.kind) {
                             is AlbumKind.Bucket -> {
                                 val list by viewModel.observeAlbumMedia(kind.bucketId)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                                list
+                            }
+                            is AlbumKind.Together -> {
+                                val list by viewModel.observePeopleTogether(kind.personIds)
                                     .collectAsStateWithLifecycle(initialValue = emptyList())
                                 list
                             }

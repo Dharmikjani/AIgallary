@@ -97,6 +97,21 @@ interface PersonDao {
     )
     fun observeMediaForPerson(personId: Long, modelVersion: Int): Flow<List<MediaEntity>>
 
+    @Query(
+        """
+        SELECT m.* FROM media_items m
+        INNER JOIN faces f ON f.mediaStoreId = m.mediaStoreId
+        WHERE f.personId IN (:personIds)
+          AND f.isIgnored = 0
+          AND f.modelVersion = :modelVersion
+          AND m.isTrashed = 0
+        GROUP BY m.mediaStoreId
+        HAVING COUNT(DISTINCT f.personId) = :personCount
+        ORDER BY m.dateTakenMs DESC, m.mediaStoreId DESC
+        """
+    )
+    fun observeMediaTogether(personIds: List<Long>, personCount: Int, modelVersion: Int): Flow<List<MediaEntity>>
+
     @Query("SELECT * FROM persons WHERE personId = :personId LIMIT 1")
     fun observePerson(personId: Long): Flow<PersonEntity?>
 

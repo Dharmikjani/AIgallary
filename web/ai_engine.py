@@ -120,6 +120,58 @@ def load_image_bgr(path: str, max_dim: int = 1024) -> Optional[np.ndarray]:
         return None
 
 
+SIDEWAYS_AR_RETRY_THRESH = 1.25
+
+
+def maybe_retry_sideways_align(
+    detector: "ScrfdDetector",
+    img_bgr: np.ndarray,
+    det: DetectedFace,
+) -> Tuple[np.ndarray, float, np.ndarray]:
+    """
+    If a still-photo detection is unusually wide/horizontal (ar > 1.25, typically sideways/lying),
+    rotate a padded local crop ±90° and re-detect. Keep the upright alignment only if it yields
+    a taller face box (ar <= 1.15) with comparable or higher confidence.
+    Returns (aligned_112_bgr, best_det_score, kps_used_for_quality).
+    """
+    bw = max(1.0, det.right - det.left)
+    bh = max(1.0, det.bottom - det.top)
+    default_aligned = align_face_112(img_bgr, det.keypoints)
+    if (bw / bh) <= SIDEWAYS_AR_RETRY_THRESH:
+        return default_aligned, det.score, det.keypoints
+
+    h, w = img_bgr.shape[:2]
+    cx = (det.left + det.right) * 0.5
+    cy = (det.top + det.bottom) * 0.5
+    side = max(bw, bh) * 1.9
+    x1 = max(0, int(round(cx - side * 0.5)))
+    y1 = max(0, int(round(cy - side * 0.5)))
+    x2 = min(w, int(round(cx + side * 0.5)))
+    y2 = min(h, int(round(cy + side * 0.5)))
+    patch = img_bgr[y1:y2, x1:x2]
+    if patch.size == 0 or min(patch.shape[:2]) < 32:
+        return default_aligned, det.score, det.keypoints
+
+    best_score = det.score
+    best_aligned = default_aligned
+    best_kps = det.keypoints
+    for rot_code in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        rotated = cv2.rotate(patch, rot_code)
+        cands = detector.detect(rotated, score_thresh=0.45, nms_thresh=0.40)
+        if not cands:
+            continue
+        top = cands[0]
+        rbw = max(1.0, top.right - top.left)
+        rbh = max(1.0, top.bottom - top.top)
+        rar = rbw / rbh
+        if rar <= 1.15 and top.score >= max(0.50, det.score - 0.05):
+            if best_aligned is default_aligned or top.score > best_score:
+                best_aligned = align_face_112(rotated, top.keypoints)
+                best_score = top.score
+                best_kps = top.keypoints
+    return best_aligned, best_score, best_kps
+
+
 def align_face_112(img_bgr: np.ndarray, kps: np.ndarray) -> np.ndarray:
     """Umeyama 2D similarity (scale, rotation, tx, ty) matching FaceAligner.kt."""
     src = kps.astype(np.float64)
@@ -431,12 +483,15 @@ class FaceEngine:
             # Drop tiny low-confidence background faces BEFORE alignment/embedding to save CPU
             if min_dim < 28.0 and d.score < 0.58:
                 continue
-            aligned = align_face_112(img_bgr, d.keypoints)
+            if video_timestamp_ms is None:
+                aligned, eff_score, eff_kps = maybe_retry_sideways_align(self._detector, img_bgr, d)
+            else:
+                aligned, eff_score, eff_kps = align_face_112(img_bgr, d.keypoints), d.score, d.keypoints
             lap_var = compute_laplacian_var(aligned)
             # Drop extreme smeared/unrecognizable blobs before expensive embedding
             if lap_var < 12.0 and min_dim < 42.0:
                 continue
-            quality = compute_quality_score(aligned, bw, bh, d.score, d.keypoints, lap_var=lap_var)
+            quality = compute_quality_score(aligned, bw, bh, eff_score, eff_kps, lap_var=lap_var)
             emb = self._embedder.embed(aligned)
             crop = padded_face_crop(img_bgr, d.left, d.top, d.right, d.bottom)
             results.append(
@@ -445,7 +500,7 @@ class FaceEngine:
                     top_norm=max(0.0, min(1.0, d.top / float(h))),
                     right_norm=max(0.0, min(1.0, d.right / float(w))),
                     bottom_norm=max(0.0, min(1.0, d.bottom / float(h))),
-                    det_score=d.score,
+                    det_score=eff_score,
                     quality_score=quality,
                     embedding=emb,
                     aligned_bgr=aligned,

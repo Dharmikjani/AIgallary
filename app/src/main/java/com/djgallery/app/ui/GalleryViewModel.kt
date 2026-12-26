@@ -490,6 +490,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             personDao.observeMediaForPerson(personId, s.recognizerProfile.modelVersion)
         }
 
+    fun observePeopleTogether(personIds: List<Long>): Flow<List<MediaEntity>> {
+        val distinct = personIds.distinct()
+        return settings.flatMapLatest { s ->
+            personDao.observeMediaTogether(distinct, distinct.size, s.recognizerProfile.modelVersion)
+        }
+    }
+
     fun observePerson(personId: Long): Flow<PersonEntity?> =
         personDao.observePerson(personId)
 

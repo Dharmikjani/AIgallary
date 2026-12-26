@@ -27,6 +27,18 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Set up Python (for Web syntax check)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check Web Python syntax
+        run: python -m py_compile web/ai_engine.py web/cleanup.py web/clusterer.py web/config.py web/db.py web/server.py
+
+      - name: Check Web JS syntax
+        run: |
+          python -c "import re, subprocess, tempfile, os; p='web/static/app.js'; os.path.isfile(p) and subprocess.check_call(['node','--check',p])"
+
       - name: Compile debug app and unit test sources
         run: ./gradlew :app:compileDebugKotlin :app:compileDebugUnitTestKotlin --no-daemon --console=plain
 

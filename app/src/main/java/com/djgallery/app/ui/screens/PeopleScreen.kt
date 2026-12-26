@@ -115,6 +115,7 @@ fun PeopleScreen(
     onPersonClick: (PersonSummaryRow) -> Unit,
     onMergePeople: (List<Long>, Long) -> Unit,
     onOpenSettings: () -> Unit,
+    onShowTogether: (List<Long>) -> Unit = {},
     samePhotoDuplicates: List<SamePhotoDuplicateItem> = emptyList(),
     smartPairQueue: List<SmartPairSuggestion> = emptyList(),
     onOpenSamePhotoReview: () -> Unit = {},
@@ -317,15 +318,36 @@ fun PeopleScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null, tint = Color.White)
-                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Tap Merge icon to combine ${selectedPersonIds.size} people",
+                            text = "${selectedPersonIds.size} selected",
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium
                         )
+                        TextButton(
+                            onClick = {
+                                val ids = selectedPersonIds.toList()
+                                selectedPersonIds = emptySet()
+                                onShowTogether(ids)
+                            }
+                        ) {
+                            Text("Together", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(
+                            onClick = {
+                                val chosen = people.filter { it.personId in selectedPersonIds }
+                                val target = chosen.firstOrNull { it.name != null } ?: chosen.first()
+                                val sources = chosen.map { it.personId }.filter { it != target.personId }
+                                onMergePeople(sources, target.personId)
+                                selectedPersonIds = emptySet()
+                            }
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null, tint = Color.White)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Merge", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
