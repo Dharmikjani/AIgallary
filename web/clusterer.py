@@ -771,7 +771,7 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
                 candidate_pairs.append((float(sims[r, c]), gi, gj))
 
         candidate_pairs.sort(key=lambda t: t[0], reverse=True)
-        for _, gi, gj in candidate_pairs:
+        for cent_sim, gi, gj in candidate_pairs:
             id_a, id_b = ids[gi], ids[gj]
             if id_a not in active_map or id_b not in active_map:
                 continue
@@ -785,27 +785,183 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
                 id_a in blocked_map.get(f.face_id, set()) for f in faces_b
             ):
                 continue
-            if _clusters_violate_same_photo(faces_a, faces_b, cfg["same_photo_allow_sim"]):
-                continue
-            # Average-linkage check across top anchors prevents single-outlier bridging
+            # Average-linkage check across diverse anchors prevents single-outlier bridging
             pair_sims = [
                 cosine_similarity(a.embedding, b.embedding)
-                for a in pa.anchors[:5]
-                for b in pb.anchors[:5]
+                for a in pa.anchors
+                for b in pb.anchors
             ]
             pair_sims.sort(reverse=True)
             avg_top = sum(pair_sims[:3]) / max(1, min(3, len(pair_sims)))
-            if avg_top >= merge_t:
-                target, source = (id_b, id_a) if (pb.is_named and not pa.is_named) else (id_a, id_b)
-                _merge_two_db(conn, source, target)
-                combined = seeded.get(target, []) + seeded.pop(source, [])
-                seeded[target] = combined
-                active_map.pop(source, None)
-                core_combined = [f for f in combined if f.face_id in core_ids or f.is_locked]
-                active_map[target] = _build_cluster_person(target, named_map.get(target, False), core_combined)
+            if avg_top < merge_t:
+                continue
+            # Smart Same-Photo Merge Rule:
+            # Block moderate-similarity clashes (protect friends in same photo),
+            # but allow ultra-high-confidence splits (>= 0.80 centroid & >= 0.50 top-anchor avg)
+            # caused by B612 / PicsArt / COLLAGE multi-panel photos or stray outliers.
+            if _clusters_violate_same_photo(faces_a, faces_b, cfg["same_photo_allow_sim"]):
+                if not (cent_sim >= 0.80 and avg_top >= 0.50):
+                    continue
+            target, source = (id_b, id_a) if (pb.is_named and not pa.is_named) else (id_a, id_b)
+            _merge_two_db(conn, source, target)
+            combined = seeded.get(target, []) + seeded.pop(source, [])
+            seeded[target] = combined
+            active_map.pop(source, None)
+            core_combined = [f for f in combined if f.face_id in core_ids or f.is_locked]
+            active_map[target] = _build_cluster_person(target, named_map.get(target, False), core_combined)
+
+    # Post-cluster Outlier Pruning: evict auto-assigned faces that drifted far from their cluster centroid
+    # (prevents sharp strangers like 19%-36% outliers from contaminating real people's groups).
+    prune_thresh = max(0.42, float(cfg["assign"]) + 0.04)
+    _prune_cluster_outliers(
+        conn=conn,
+        seeded=seeded,
+        core_ids=core_ids,
+        blocked_map=blocked_map,
+        min_sim_thresh=prune_thresh,
+        reassign_thresh=max(0.48, float(cfg["merge"]) + 0.04),
+    )
 
     delete_empty_unnamed_persons(conn)
+    refresh_smart_covers(conn, model_version)
     conn.commit()
+
+
+def _prune_cluster_outliers(
+    conn: sqlite3.Connection,
+    seeded: Dict[int, List[ClusterFace]],
+    core_ids: Set[int],
+    blocked_map: Dict[int, Set[int]],
+    min_sim_thresh: float = 0.42,
+    reassign_thresh: float = 0.48,
+) -> int:
+    """
+    Safely evict clearly mismatched auto-assigned faces (< min_sim_thresh to cluster core centroid)
+    from clusters with >= 4 faces. Tries reassigning to a strongly matching cluster (>= reassign_thresh),
+    otherwise isolates the face into its own clean 1-photo cluster. Never touches manual/confirmed faces.
+    """
+    centroids_by_pid: Dict[int, np.ndarray] = {}
+    for pid, lst in seeded.items():
+        if len(lst) < 2:
+            continue
+        cores = [f for f in lst if f.face_id in core_ids or f.is_locked]
+        ref = cores if len(cores) >= 3 else lst
+        mat = np.stack([f.embedding for f in ref], axis=0).astype(np.float32)
+        c = mat.mean(axis=0)
+        n = float(np.linalg.norm(c))
+        if n > 1e-8:
+            centroids_by_pid[pid] = c / n
+
+    if not centroids_by_pid:
+        return 0
+
+    cand_pids = [pid for pid, lst in seeded.items() if len(lst) >= 3 and pid in centroids_by_pid]
+    cand_mat = np.stack([centroids_by_pid[pid] for pid in cand_pids], axis=0).astype(np.float32) if cand_pids else None
+
+    evicted: List[Tuple[int, ClusterFace]] = []
+    for pid, lst in list(seeded.items()):
+        if len(lst) < 4 or pid not in centroids_by_pid:
+            continue
+        cent = centroids_by_pid[pid]
+        keep: List[ClusterFace] = []
+        removed_here: List[ClusterFace] = []
+        for cf in lst:
+            if cf.is_locked:
+                keep.append(cf)
+                continue
+            sim = float(np.dot(cf.embedding, cent))
+            if sim < min_sim_thresh:
+                removed_here.append(cf)
+            else:
+                keep.append(cf)
+        if not keep:
+            continue
+        if removed_here:
+            seeded[pid] = keep
+            for cf in removed_here:
+                evicted.append((pid, cf))
+
+    if not evicted:
+        return 0
+
+    updates: List[Tuple[int, int]] = []
+    for old_pid, cf in evicted:
+        blocked = blocked_map.get(cf.face_id, set())
+        target_pid: Optional[int] = None
+        if cand_mat is not None and len(cand_pids) > 0:
+            sims = cand_mat @ cf.embedding.astype(np.float32, copy=False)
+            best_idx = int(np.argmax(sims))
+            best_pid = cand_pids[best_idx]
+            if best_pid != old_pid and best_pid not in blocked and float(sims[best_idx]) >= reassign_thresh:
+                target_pid = best_pid
+        if target_pid is None:
+            cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
+            target_pid = int(cur.lastrowid)
+            seeded[target_pid] = [ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms)]
+        else:
+            seeded.setdefault(target_pid, []).append(ClusterFace(cf.face_id, cf.embedding, cf.quality_score, target_pid, False, False, cf.media_id, cf.is_video, cf.date_taken_ms))
+        updates.append((target_pid, cf.face_id))
+
+    if updates:
+        conn.executemany("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", updates)
+    return len(updates)
+
+
+def refresh_smart_covers(conn: sqlite3.Connection, model_version: int) -> int:
+    """
+    Pick a representative preview avatar per cluster using:
+        score = 0.65 * cosine_sim_to_centroid + 0.35 * quality_score
+    Prevents a sharp wrong outlier (e.g. 19%-35% match) from becoming a person's preview photo.
+    Respects user-chosen cover_face_id on named persons as long as it is valid and matches >= 0.50.
+    """
+    person_rows = conn.execute("SELECT person_id, name, cover_face_id FROM persons").fetchall()
+    existing_cover = {int(r["person_id"]): (r["name"] is not None, r["cover_face_id"]) for r in person_rows}
+
+    face_rows = conn.execute(
+        """
+        SELECT face_id, person_id, quality_score, embedding
+        FROM faces
+        WHERE model_version = ? AND is_ignored = 0 AND person_id IS NOT NULL
+        """,
+        (model_version,),
+    ).fetchall()
+
+    by_pid: Dict[int, List[Tuple[int, float, np.ndarray]]] = {}
+    for r in face_rows:
+        v = decode_vec(r["embedding"]).astype(np.float32)
+        n = float(np.linalg.norm(v))
+        if n > 1e-8:
+            v = v / n
+        by_pid.setdefault(int(r["person_id"]), []).append((int(r["face_id"]), float(r["quality_score"]), v))
+
+    updates: List[Tuple[int, int]] = []
+    for pid, items in by_pid.items():
+        if not items:
+            continue
+        mat = np.stack([t[2] for t in items], axis=0).astype(np.float32)
+        cent = mat.mean(axis=0)
+        cn = float(np.linalg.norm(cent))
+        if cn > 1e-8:
+            cent = cent / cn
+        sims = mat @ cent
+
+        is_named, cur_cid = existing_cover.get(pid, (False, None))
+        if is_named and cur_cid is not None:
+            cur_match = [i for i, (fid, _, _) in enumerate(items) if fid == int(cur_cid)]
+            if cur_match and float(sims[cur_match[0]]) >= 0.50:
+                continue
+
+        # Prefer faces with sim >= 0.55 when available so preview is always clearly the main person
+        valid_idxs = [i for i in range(len(items)) if float(sims[i]) >= 0.55]
+        pool_idxs = valid_idxs if valid_idxs else list(range(len(items)))
+        best_i = max(pool_idxs, key=lambda i: 0.65 * float(sims[i]) + 0.35 * items[i][1])
+        best_fid = items[best_i][0]
+        if cur_cid != best_fid:
+            updates.append((best_fid, pid))
+
+    if updates:
+        conn.executemany("UPDATE persons SET cover_face_id = ? WHERE person_id = ?", updates)
+    return len(updates)
 
 
 def _merge_two_db(conn: sqlite3.Connection, source_id: int, target_id: int) -> None:

@@ -183,10 +183,20 @@ Where the extra **`~300–700 ms/photo`** goes in real life:
 - **Intel OpenVINO EP + DirectML EP + CPU fallback** via `build_ort_session()` (`ORT_SEQUENTIAL`, `enable_cpu_mem_arena`, `ORT_ENABLE_ALL`, physical-core `intra_op_num_threads = 4`, persistent `data/ov_cache`, env override `DJ_OPENVINO_DEVICE=GPU|CPU|AUTO`) (`web/ai_engine.py`).
 - **Optional `PyTurboJPEG` fast SIMD decoder** with automatic EXIF orientation handling (`web/ai_engine.py`, `web/requirements.txt`).
 - **Detected hardware:** `Intel64 Family 6 Model 126 Stepping 5` (**10th Gen Ice Lake**, 4C/8T, AVX-512 + VNNI + Gen11 iGPU FP16). Currently running `onnxruntime 1.23.2` (`CPUExecutionProvider`).
-- **Post-scan install command** *(do NOT run while scan server is active)*:
+- **Post-scan install command** *(INSTALLED 2026-12-27)*:
   ```bat
-  pip uninstall -y onnxruntime && pip install onnxruntime-openvino>=1.18.0
+  pip uninstall -y onnxruntime && pip install "onnxruntime-openvino==1.23.0" "openvino==2025.3.*"
   ```
+
+### Real OpenVINO Benchmark Results (Intel Ice Lake 4C/8T)
+
+| Model | `ORT-CPU` | `OV-CPU` (`max_diff`) | `OV-GPU-FP16` (`max_diff`) | Selected Auto Default |
+|---|---:|---:|---:|---|
+| **`SCRFD-2.5G`** (`640×640`) | **`97.63 ms`** | `179.91 ms` (`0.00000`) | `351.50 ms` (`0.00072`) | **`ORT-CPU`** (`3.6×` faster than GPU!) |
+| **`SCRFD-10G`** (`640×640`) | `350.22 ms` | `272.39 ms` (`0.00000`) | **`248.63 ms`** (`0.00245`) | **`OV-GPU-FP16`** (`1.41×` faster!) |
+| **`w600k_mbf`** (`112×112`) | `29.77 ms` | **`14.79 ms`** (`0.00000`) | `22.67 ms` (`0.02443`) | **`OV-CPU`** (**`2.01×` faster, bit-exact!**) |
+
+**Real live scan jump (Tier A + Tier B, before OpenVINO):** `0.98 photos/sec` → **`5.52–6.72 photos/sec`** on the last `1,355` photos (`0` errors, `1.30` faces/photo vs `1.47` prev batch, `5.5%` vs `5.3%` 0-face rate).
 
 ---
 

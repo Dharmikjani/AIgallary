@@ -20,6 +20,13 @@ from pydantic import BaseModel
 
 from ai_engine import FaceEngine, load_image_bgr
 from cleanup import compute_dhash, compute_sharpness, group_near_duplicates
+from vector_lab import (
+    get_duplicate_cluster_pairs,
+    get_people_galaxy,
+    get_person_outliers,
+    get_threshold_histogram,
+    invalidate_vector_lab_cache,
+)
 from clusterer import (
     IncrementalClusterCache,
     assign_new_faces_incremental,
@@ -215,6 +222,136 @@ class ScanController:
             self._thread = threading.Thread(target=self._run, args=(auto_refresh,), daemon=True)
             self._thread.start()
             return True
+
+    def start_retry_zero_faces(self, score_thresh: float = 0.38) -> bool:
+        with self._lock:
+            if self.running:
+                return False
+            self._stop_event.clear()
+            self.running = True
+            self.last_error = None
+            self.phase = "loading"
+            self.message = "Loading SCRFD-10G for 0-face retry..."
+            self.processed = 0
+            self.total = 0
+            self.faces_found = 0
+            self.photos_per_sec = 0.0
+            self.eta_text = None
+            self._thread = threading.Thread(target=self._run_retry_zero_faces, args=(score_thresh,), daemon=True)
+            self._thread.start()
+            return True
+
+    def _run_retry_zero_faces(self, score_thresh: float = 0.38) -> None:
+        conn = connect()
+        try:
+            s = get_settings(conn)
+            prof_key = s["recognizer_profile"]
+            model_ver = active_model_version(prof_key)
+            flip_tta = bool(s["flip_tta"])
+            rows = conn.execute(
+                """
+                SELECT m.media_id, m.path, m.file_name
+                FROM media_items m
+                WHERE m.face_scan_status = 1
+                  AND m.is_video = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM faces f
+                      WHERE f.media_id = m.media_id
+                        AND f.is_ignored = 0
+                        AND f.model_version = ?
+                  )
+                ORDER BY m.date_taken_ms DESC, m.media_id DESC
+                """,
+                (model_ver,),
+            ).fetchall()
+            total = len(rows)
+            if total == 0:
+                with self._lock:
+                    self.phase = "idle"
+                    self.message = "No 0-face photos to retry"
+                return
+
+            engine.ensure_loaded("extreme", prof_key, flip_tta)
+            start_t = time.monotonic()
+            new_face_ids: List[int] = []
+            processed = 0
+            with self._lock:
+                self.phase = "scanning"
+                self.total = total
+
+            for row in rows:
+                if self._stop_event.is_set():
+                    break
+                media_id = int(row["media_id"])
+                path = row["path"]
+                if os.path.isfile(path):
+                    try:
+                        img_bgr = load_image_bgr(path, max_dim=1024)
+                        if img_bgr is not None:
+                            extracted = engine.process_frame(
+                                img_bgr,
+                                model_mode="extreme",
+                                recognizer_profile=prof_key,
+                                enable_flip_tta=flip_tta,
+                                score_thresh=score_thresh,
+                            )
+                            if extracted:
+                                with DB_WRITE_LOCK:
+                                    for f in extracted:
+                                        cur = conn.execute(
+                                            """
+                                            INSERT INTO faces (
+                                                media_id, left_norm, top_norm, right_norm, bottom_norm,
+                                                det_score, quality_score, embedding, person_id,
+                                                assignment_source, is_ignored, model_version, video_timestamp_ms
+                                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)
+                                            """,
+                                            (
+                                                media_id,
+                                                f.left_norm, f.top_norm, f.right_norm, f.bottom_norm,
+                                                f.det_score, f.quality_score, encode_vec(f.embedding), model_ver,
+                                            ),
+                                        )
+                                        fid = int(cur.lastrowid)
+                                        cv2.imwrite(str(FACE_CROPS_DIR / f"{fid}.jpg"), f.crop_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                                        new_face_ids.append(fid)
+                                    conn.commit()
+                    except Exception as exc:
+                        with self._lock:
+                            self.last_error = f"Retry skipped {row['file_name']}: {exc}"
+
+                processed += 1
+                elapsed = max(0.5, time.monotonic() - start_t)
+                pps = processed / elapsed
+                rem = max(0, total - processed)
+                with self._lock:
+                    self.processed = processed
+                    self.faces_found = len(new_face_ids)
+                    self.photos_per_sec = pps
+                    self.eta_text = _format_eta(rem, pps)
+                    self.message = f"10G Retry {row['file_name']}"
+
+            if new_face_ids and not self._stop_event.is_set():
+                with self._lock:
+                    self.phase = "grouping"
+                    self.message = f"Grouping {len(new_face_ids)} newly found faces..."
+                with DB_WRITE_LOCK:
+                    inc_cache = IncrementalClusterCache(conn, model_ver)
+                    assign_new_faces_incremental(conn, new_face_ids, s["strictness"], model_ver, cache=inc_cache)
+
+            with self._lock:
+                self.phase = "paused" if self._stop_event.is_set() else "idle"
+                self.message = f"10G retry paused ({len(new_face_ids)} found)" if self._stop_event.is_set() else f"10G retry done (+{len(new_face_ids)} faces)"
+                self.eta_text = None
+        except Exception as exc:
+            with self._lock:
+                self.phase = "error"
+                self.last_error = str(exc)
+                self.message = f"10G retry failed: {exc}"
+        finally:
+            conn.close()
+            with self._lock:
+                self.running = False
 
     def _run(self, auto_refresh: bool = False) -> None:
         conn = connect()
@@ -963,6 +1100,14 @@ def api_scan_rescan():
     return {"ok": True}
 
 
+@app.post("/api/scan/retry-zero-faces")
+def api_scan_retry_zero_faces(score_thresh: float = Query(default=0.38, ge=0.20, le=0.60)):
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="A scan is already running. Please wait or pause first.")
+    started = scanner.start_retry_zero_faces(score_thresh=score_thresh)
+    return {"started": started, "score_thresh": score_thresh, "scan": scanner.status()}
+
+
 @app.post("/api/recluster")
 def api_recluster():
     if scanner.status()["running"]:
@@ -972,6 +1117,7 @@ def api_recluster():
         try:
             s = get_settings(conn)
             recluster_all(conn, s["strictness"], active_model_version(s["recognizer_profile"]))
+            invalidate_vector_lab_cache()
             return {"ok": True, "strictness": s["strictness"]}
         finally:
             conn.close()
@@ -1000,6 +1146,7 @@ def api_media(
     album: Optional[str] = None,
     favorite: Optional[bool] = None,
     video: Optional[bool] = None,
+    no_faces: Optional[bool] = None,
     hide_clutter: bool = False,
     q: Optional[str] = None,
     person_ids: Optional[str] = None,
@@ -1020,6 +1167,12 @@ def api_media(
         if hide_clutter:
             clauses.append("m.is_clutter = 0")
         model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
+        if no_faces is True:
+            clauses.append(
+                "m.face_scan_status = 1 AND m.is_video = 0 AND NOT EXISTS ("
+                "SELECT 1 FROM faces fn WHERE fn.media_id = m.media_id AND fn.is_ignored = 0 AND fn.model_version = ?)"
+            )
+            params.append(model_ver)
         if person_ids:
             parsed_pids = sorted({int(x.strip()) for x in person_ids.split(",") if x.strip().isdigit()})
             for pid in parsed_pids:
@@ -1131,9 +1284,23 @@ def api_albums():
         ).fetchall()
         favs = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_favorite = 1").fetchone()[0]
         vids = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_video = 1").fetchone()[0]
+        model_ver = active_model_version(get_settings(conn)["recognizer_profile"])
+        no_faces = conn.execute(
+            """
+            SELECT COUNT(*) FROM media_items m
+            WHERE m.face_scan_status = 1
+              AND m.is_video = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM faces f
+                  WHERE f.media_id = m.media_id AND f.is_ignored = 0 AND f.model_version = ?
+              )
+            """,
+            (model_ver,),
+        ).fetchone()[0]
         return {
             "favorites_count": favs,
             "videos_count": vids,
+            "no_faces_count": no_faces,
             "albums": [dict(r) for r in rows],
         }
     finally:
@@ -1616,6 +1783,83 @@ def api_cleanup():
         _cleanup_cache["key"] = cache_key
         _cleanup_cache["groups"] = groups
     return {"groups": groups}
+
+
+@app.get("/api/vector-lab/galaxy")
+def api_vector_lab_galaxy(
+    min_photos: int = Query(default=5, ge=1, le=500),
+    max_people: int = Query(default=250, ge=10, le=600),
+    edge_min_sim: Optional[float] = Query(default=None, ge=0.10, le=0.95),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_people_galaxy(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            min_photos=min_photos,
+            max_people=max_people,
+            edge_min_sim=edge_min_sim,
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/person/{person_id}")
+def api_vector_lab_person(
+    person_id: int,
+    max_faces: int = Query(default=800, ge=20, le=2000),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_person_outliers(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            person_id=person_id,
+            max_faces=max_faces,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Person not found")
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/histogram")
+def api_vector_lab_histogram():
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_threshold_histogram(conn, model_ver=model_ver, strictness=s["strictness"])
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/duplicates")
+def api_vector_lab_duplicates(
+    min_photos: int = Query(default=5, ge=1, le=500),
+    min_sim: float = Query(default=0.55, ge=0.30, le=0.99),
+    limit: int = Query(default=120, ge=10, le=300),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_duplicate_cluster_pairs(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            min_photos=min_photos,
+            min_sim=min_sim,
+            limit=limit,
+        )
+    finally:
+        conn.close()
 
 
 @app.get("/api/curation/export")

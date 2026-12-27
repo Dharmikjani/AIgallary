@@ -412,3 +412,52 @@
     .sim-card { aspect-ratio: 1; border-radius: 14px; overflow: hidden; border: 2px solid var(--red); position: relative; cursor: pointer; }
     .sim-card img { width: 100%; height: 100%; object-fit: cover; }
     .sim-pct { position: absolute; bottom: 4px; right: 4px; background: rgba(0,0,0,0.75); color: #fff; font-size: 10px; padding: 1px 6px; border-radius: 999px; }
+
+    /* Vector Lab */
+    .vl-controls { margin-bottom: 10px; }
+    .vl-ctl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; }
+    .vl-ctl select, .vl-select { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 3px 6px; font-size: 12px; max-width: 220px; }
+    .vl-layout { display: grid; grid-template-columns: minmax(0, 1fr) 295px; gap: 14px; height: calc(100vh - 210px); min-height: 460px; }
+    .vl-stage { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 18px; overflow: hidden; }
+    .vl-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    .vl-canvas:active { cursor: grabbing; }
+    .vl-hud { position: absolute; left: 12px; bottom: 10px; font-size: 11px; color: var(--muted); background: rgba(0,0,0,0.52); backdrop-filter: blur(4px); padding: 4px 10px; border-radius: 999px; pointer-events: none; }
+    .vl-tooltip { display: none; position: absolute; z-index: 20; pointer-events: none; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px; font-size: 12px; box-shadow: 0 10px 28px rgba(0,0,0,0.45); max-width: 260px; }
+    .vl-inspector { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; padding-right: 2px; }
+    .vl-insp-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .vl-insp-avatar { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; border: 2px solid var(--border); flex-shrink: 0; }
+    .vl-kv { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+    .vl-kv span { color: var(--muted); }
+    .vl-alert-list { display: flex; flex-direction: column; gap: 4px; max-height: 360px; overflow-y: auto; }
+    .vl-alert-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px; font-size: 12px; cursor: pointer; text-align: left; }
+    .vl-alert-row:hover { border-color: var(--accent); }
+    .vl-face-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-height: 300px; overflow-y: auto; }
+    .vl-face-chip { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; border: 2px solid var(--border); cursor: pointer; }
+    .vl-face-chip.out { border-color: var(--red); }
+    .vl-face-chip.sel { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(35,132,255,0.45); }
+    .vl-face-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .vl-face-chip span { position: absolute; bottom: 2px; right: 3px; background: rgba(0,0,0,0.72); color: #fff; font-size: 9.5px; padding: 1px 4px; border-radius: 999px; }
+    .vl-kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .vl-kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 3px; }
+    .vl-kpi strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+    .vl-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+    .vl-verdict { background: var(--surface); border: 1px solid rgba(35,132,255,0.35); border-radius: 14px; padding: 12px 16px; margin-bottom: 12px; font-size: 13.5px; line-height: 1.5; }
+    .vl-dup-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 12px; }
+    .vl-dup-card { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 10px; transition: border-color 0.15s ease; }
+    .vl-dup-card:hover { border-color: rgba(35,132,255,0.45); }
+    .vl-dup-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .vl-dup-person { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; width: 112px; cursor: pointer; }
+    .vl-dup-person img { width: 76px; height: 76px; border-radius: 50%; object-fit: cover; border: 2.5px solid var(--border); }
+    .vl-dup-person strong { font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .vl-dup-mid { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+    .vl-dup-pct { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .vl-dup-reason { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; background: var(--surface-2); color: var(--muted); text-align: center; }
+    .vl-dup-reason.collage { background: rgba(245,158,11,0.16); color: var(--amber); }
+    .vl-dup-reason.clash { background: rgba(239,68,68,0.14); color: #f87171; }
+    .vl-dup-reason.clean { background: rgba(34,197,94,0.14); color: var(--green); }
+    .vl-clash-links { display: flex; flex-wrap: wrap; gap: 6px; }
+    .vl-clash-pill { font-size: 11px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .vl-clash-pill:hover { border-color: var(--accent); }
+    .vl-dup-actions { display: flex; gap: 8px; }
+    .vl-dup-actions .btn { flex: 1; justify-content: center; }
+    @media (max-width: 1050px) { .vl-layout { grid-template-columns: 1fr; height: auto; } .vl-stage { height: 420px; } .vl-dup-list { grid-template-columns: 1fr; } }

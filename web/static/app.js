@@ -4,6 +4,7 @@ const state = {
       activeAlbum: null,
       filterFav: false,
       filterVid: false,
+      filterNoFaces: false,
       filterPersonIds: [],
       search: "",
       cols: 5,
@@ -48,6 +49,7 @@ const state = {
         activeAlbum: state.activeAlbum,
         filterFav: state.filterFav,
         filterVid: state.filterVid,
+        filterNoFaces: state.filterNoFaces,
         filterPersonIds: [...state.filterPersonIds],
         viewerOpen: $("viewerModal").classList.contains("open"),
       };
@@ -59,6 +61,7 @@ const state = {
         cur.activeAlbum === snap.activeAlbum &&
         cur.filterFav === snap.filterFav &&
         cur.filterVid === snap.filterVid &&
+        Boolean(cur.filterNoFaces) === snap.filterNoFaces &&
         JSON.stringify(cur.filterPersonIds || []) === JSON.stringify(snap.filterPersonIds) &&
         cur.viewerOpen === snap.viewerOpen
       ) {
@@ -100,6 +103,7 @@ const state = {
       if (state.tab === "people" && state.activePersonId) return `person:${state.activePersonId}`;
       if (state.tab === "pictures" && state.filterPersonIds.length) return `pictures:together:${state.filterPersonIds.join(",")}`;
       if (state.tab === "pictures" && state.activeAlbum) return `album:${state.activeAlbum}`;
+      if (state.tab === "pictures" && state.filterNoFaces) return "pictures:nofaces";
       if (state.tab === "pictures" && state.filterFav) return "pictures:fav";
       if (state.tab === "pictures" && state.filterVid) return "pictures:vid";
       return state.tab;
@@ -260,6 +264,7 @@ const state = {
 
     async function render(preserveScroll = false) {
       const mySeq = ++state.renderSeq;
+      if (state.tab !== "vectorlab" && window.DJVectorLab && window.DJVectorLab.stop) window.DJVectorLab.stop();
       document.documentElement.style.setProperty("--cols", state.cols);
       document.querySelectorAll(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.tab === state.tab));
       updateMergeBar();
@@ -270,6 +275,7 @@ const state = {
           people: ["Loading people...", "Reading face clusters from local database."],
           albums: ["Loading albums...", "Preparing folder summaries."],
           cleanup: ["Scanning for near-duplicates...", "Comparing 64-bit dHash fingerprints across indexed photos (may take a moment while a scan is running)."],
+          vectorlab: ["Computing 512-D projection...", "Running offline NumPy PCA & similarity analysis."],
           settings: ["Loading settings...", "Reading engine configuration."],
         };
         const [lt, ls] = loadingLabels[state.tab] || ["Loading...", ""];
@@ -298,6 +304,7 @@ const state = {
         if (state.activeAlbum) params.set("album", state.activeAlbum);
         if (state.filterFav) params.set("favorite", "true");
         if (state.filterVid) params.set("video", "true");
+        if (state.filterNoFaces) params.set("no_faces", "true");
         if (state.filterPersonIds.length) params.set("person_ids", state.filterPersonIds.join(","));
         if (s.hide_clutter_timeline) params.set("hide_clutter", "true");
         if (state.search.trim()) params.set("q", state.search.trim());
@@ -337,7 +344,7 @@ const state = {
           }
           const heading = state.filterPersonIds.length
             ? "Photos Together"
-            : (state.activeAlbum || (state.filterFav ? "Favorites" : state.filterVid ? "Videos" : "Pictures"));
+            : (state.filterNoFaces ? "No Faces Detected" : (state.activeAlbum || (state.filterFav ? "Favorites" : state.filterVid ? "Videos" : "Pictures")));
           return `
             <div class="page-header">
               <div>
@@ -345,7 +352,8 @@ const state = {
                 <div class="page-sub">Showing ${state.mediaItems.length} of ${state.mediaTotal} items • ${prog.faces} faces detected offline</div>
               </div>
               <div class="chip-row">
-                ${(state.activeAlbum || state.filterFav || state.filterVid || state.filterPersonIds.length) ? `<button class="btn btn-sm" id="clearFilterBtn">← All</button>` : ""}
+                ${(state.activeAlbum || state.filterFav || state.filterVid || state.filterNoFaces || state.filterPersonIds.length) ? `<button class="btn btn-sm" id="clearFilterBtn">← All</button>` : ""}
+                ${state.filterNoFaces ? `<button class="btn btn-sm btn-primary" id="retryZeroFacesBtn">🎯 Retry 0-face (SCRFD-10G @0.38)</button>` : ""}
                 <button class="chip ${s.hide_clutter_timeline ? "active" : ""}" id="clutterChip">Hide clutter</button>
                 <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted)">
                   Cols <input type="range" min="3" max="7" value="${state.cols}" id="colSlider" style="width:90px"/>
@@ -392,11 +400,21 @@ const state = {
             state.activeAlbum = null;
             state.filterFav = false;
             state.filterVid = false;
+            state.filterNoFaces = false;
             state.filterPersonIds = [];
             state.tab = wasTogether ? "people" : "albums";
             pushNavState();
             render();
           };
+          if ($("retryZeroFacesBtn")) $("retryZeroFacesBtn").onclick = () => safeAction(async () => {
+            await api("/api/scan/retry-zero-faces?score_thresh=0.38", { method: "POST" });
+            showSnackbar("Started SCRFD-10G (@0.38) retry on 0-face photos!");
+            await refreshOverview();
+            state.tab = "people";
+            state.filterNoFaces = false;
+            pushNavState();
+            render();
+          });
           root.querySelectorAll("[data-open]").forEach(el => el.onclick = () => openViewer(state.mediaItems, +el.dataset.open));
           const btn = $("loadMoreBtn");
           if (btn) btn.onclick = loadMoreMedia;
@@ -433,6 +451,7 @@ const state = {
             if (state.activeAlbum) p2.set("album", state.activeAlbum);
             if (state.filterFav) p2.set("favorite", "true");
             if (state.filterVid) p2.set("video", "true");
+            if (state.filterNoFaces) p2.set("no_faces", "true");
             if (state.filterPersonIds.length) p2.set("person_ids", state.filterPersonIds.join(","));
             if (s.hide_clutter_timeline) p2.set("hide_clutter", "true");
             if (state.search.trim()) p2.set("q", state.search.trim());
@@ -704,6 +723,8 @@ const state = {
               <button class="chip ${state.showHiddenPeople?"active":""}" id="showHiddenBtn">Show hidden</button>
               <button class="chip ${state.peopleSort==="photos"?"active":""}" data-psort="photos">Most items</button>
               <button class="chip ${state.peopleSort==="name"?"active":""}" data-psort="name">A–Z</button>
+              <button class="chip" id="viewNoFacesBtn">🚫 0-face photos</button>
+              <button class="chip" id="peopleRetryZeroBtn">🎯 Retry 0-face (10G)</button>
               <button class="chip ${s.include_videos?"active":""}" id="vidScanBtn">🎬 Videos in scan</button>
             </div>
           </div>
@@ -742,6 +763,24 @@ const state = {
           $("singleReviewDialog").classList.add("open");
         };
         $("vidScanBtn").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ include_videos: !s.include_videos }) }); await refreshOverview(); render(); };
+        if ($("viewNoFacesBtn")) $("viewNoFacesBtn").onclick = () => {
+          saveScrollPosition();
+          state.activeAlbum = null;
+          state.filterFav = false;
+          state.filterVid = false;
+          state.filterPersonIds = [];
+          state.filterNoFaces = true;
+          state.activePersonId = null;
+          state.tab = "pictures";
+          pushNavState();
+          render();
+        };
+        if ($("peopleRetryZeroBtn")) $("peopleRetryZeroBtn").onclick = () => safeAction(async () => {
+          await api("/api/scan/retry-zero-faces?score_thresh=0.38", { method: "POST" });
+          showSnackbar("Started SCRFD-10G (@0.38) retry on 0-face photos!");
+          await refreshOverview();
+          render(true);
+        });
         root.querySelectorAll("[data-strict]").forEach(el => el.onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ strictness: el.dataset.strict }) }); await refreshOverview(); render(); });
         root.querySelectorAll("[data-mode]").forEach(el => el.onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ model_mode: el.dataset.mode }) }); await refreshOverview(); render(); });
         root.querySelectorAll("[data-rec]").forEach(el => el.onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ recognizer_profile: el.dataset.rec }) }); await refreshOverview(); render(); });
@@ -784,6 +823,7 @@ const state = {
             <div class="smart-tile" id="smartFav"><div class="smart-ico" style="color:var(--heart)"><svg class="ico ico-lg" style="fill:currentColor" viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.3l7.8-7.8 1-1.1a5.5 5.5 0 0 0 0-7.8Z"/></svg></div><div><strong>Favorites</strong><div class="person-count">${data.favorites_count} items</div></div></div>
             <div class="smart-tile" id="smartVid"><div class="smart-ico" style="color:var(--accent)"><svg class="ico ico-lg" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="m10 9 5 3-5 3V9Z"/></svg></div><div><strong>Videos</strong><div class="person-count">${data.videos_count} clips</div></div></div>
             <div class="smart-tile" id="smartClean"><div class="smart-ico" style="color:var(--amber)"><svg class="ico ico-lg" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8L4 10.7l6.1 1.9L12 18.5l1.9-5.9L20 10.7l-6.1-1.9Z"/></svg></div><div><strong>Smart Cleanup</strong><div class="person-count">Near duplicates</div></div></div>
+            <div class="smart-tile" id="smartNoFaces"><div class="smart-ico" style="color:var(--muted)"><svg class="ico ico-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m4.9 4.9 14.2 14.2"/></svg></div><div><strong>No Faces</strong><div class="person-count">${data.no_faces_count ?? 0} photos</div></div></div>
           </div>
           <div class="albums-grid">
             ${data.albums.map(a => `
@@ -794,10 +834,11 @@ const state = {
             `).join("")}
           </div>
         `;
-        $("smartFav").onclick = () => { saveScrollPosition(); state.filterFav = true; state.filterVid = false; state.activeAlbum = null; state.tab = "pictures"; pushNavState(); render(); };
-        $("smartVid").onclick = () => { saveScrollPosition(); state.filterVid = true; state.filterFav = false; state.activeAlbum = null; state.tab = "pictures"; pushNavState(); render(); };
+        $("smartFav").onclick = () => { saveScrollPosition(); state.filterFav = true; state.filterVid = false; state.filterNoFaces = false; state.filterPersonIds = []; state.activeAlbum = null; state.tab = "pictures"; pushNavState(); render(); };
+        $("smartVid").onclick = () => { saveScrollPosition(); state.filterVid = true; state.filterFav = false; state.filterNoFaces = false; state.filterPersonIds = []; state.activeAlbum = null; state.tab = "pictures"; pushNavState(); render(); };
         $("smartClean").onclick = () => { saveScrollPosition(); state.tab = "cleanup"; pushNavState(); render(); };
-        root.querySelectorAll("[data-album]").forEach(el => el.onclick = () => { saveScrollPosition(); state.activeAlbum = el.dataset.album; state.tab = "pictures"; pushNavState(); render(); });
+        $("smartNoFaces").onclick = () => { saveScrollPosition(); state.filterNoFaces = true; state.filterFav = false; state.filterVid = false; state.filterPersonIds = []; state.activeAlbum = null; state.tab = "pictures"; pushNavState(); render(); };
+        root.querySelectorAll("[data-album]").forEach(el => el.onclick = () => { saveScrollPosition(); state.activeAlbum = el.dataset.album; state.filterFav = false; state.filterVid = false; state.filterNoFaces = false; state.filterPersonIds = []; state.tab = "pictures"; pushNavState(); render(); });
         requestAnimationFrame(() => { root.scrollTop = savedBeforeRender; });
       }
 
@@ -918,6 +959,29 @@ const state = {
           await api(`/api/folders/${btn.dataset.rmFolder}`, { method: "DELETE" });
           showSnackbar("Removed folder from index (files untouched on disk)");
           await refreshOverview(); render();
+        });
+      }
+
+      else if (state.tab === "vectorlab" && window.DJVectorLab) {
+        await window.DJVectorLab.render(root, mySeq, () => mySeq === state.renderSeq, {
+          api,
+          esc,
+          showSnackbar,
+          safeAction,
+          refreshOverview,
+          getOverview: () => state.overview,
+          renderApp: () => render(),
+          openPerson: pid => {
+            saveScrollPosition();
+            state.activePersonId = pid;
+            state.tab = "people";
+            pushNavState();
+            render();
+          },
+          openMediaById: f => {
+            const dateLabel = f.date_taken_ms ? new Date(f.date_taken_ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
+            openViewer([{ media_id: f.media_id, file_name: f.file_name || "", date_label: dateLabel, album_name: "", path: "", is_video: f.is_video ? 1 : 0 }], f.media_id);
+          },
         });
       }
     }
@@ -1085,6 +1149,7 @@ const state = {
       state.activeAlbum = null;
       state.filterFav = false;
       state.filterVid = false;
+      state.filterNoFaces = false;
       state.filterPersonIds = [];
       state.selectedPersons.clear();
       state.personSelectMode = false;
@@ -1137,6 +1202,7 @@ const state = {
       state.activeAlbum = null;
       state.filterFav = false;
       state.filterVid = false;
+      state.filterNoFaces = false;
       state.activePersonId = null;
       state.tab = "pictures";
       pushNavState();
@@ -1194,6 +1260,7 @@ const state = {
         state.activeAlbum = snap.activeAlbum ?? null;
         state.filterFav = Boolean(snap.filterFav);
         state.filterVid = Boolean(snap.filterVid);
+        state.filterNoFaces = Boolean(snap.filterNoFaces);
         state.filterPersonIds = Array.isArray(snap.filterPersonIds) ? snap.filterPersonIds : [];
         render();
       } finally {
@@ -1526,5 +1593,5 @@ const state = {
     }
     document.addEventListener("fullscreenchange", syncFullscreenUI);
 
-    history.replaceState({ tab: state.tab, activePersonId: null, activeAlbum: null, filterFav: false, filterVid: false, filterPersonIds: [], viewerOpen: false }, "");
+    history.replaceState({ tab: state.tab, activePersonId: null, activeAlbum: null, filterFav: false, filterVid: false, filterNoFaces: false, filterPersonIds: [], viewerOpen: false }, "");
     refreshOverview().then(render);

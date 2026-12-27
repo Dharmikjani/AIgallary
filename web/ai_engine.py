@@ -100,37 +100,37 @@ def _openvino_cache_dir() -> str:
     return str(d)
 
 
-def preferred_ort_providers() -> List:
+def preferred_ort_providers(model_path: str = "") -> List:
     """
-    Prefer Intel OpenVINO EP (Ice Lake+ AVX-512 / iGPU FP16), then DirectML GPU,
-    safely falling back to CPUExecutionProvider.
-    Override OpenVINO target via env var DJ_OPENVINO_DEVICE=CPU|GPU|AUTO.
+    Per-model benchmarked execution provider selection (Intel Ice Lake 4C/8T):
+      - SCRFD-2.5G: ORT CPU (97.6ms vs OV-CPU 179.9ms / OV-GPU 351.5ms)
+      - SCRFD-10G:  OV-GPU-FP16 (248.6ms) -> OV-CPU (272.4ms) -> ORT-CPU (350.2ms)
+      - Embedders (w600k_mbf / AdaFace): OV-CPU (14.8ms, 2.01x faster, max_diff=0.0) -> ORT-CPU (29.8ms)
+    Override globally via env var DJ_OPENVINO_DEVICE=CPU|GPU|OFF.
     """
     available = set(ort.get_available_providers())
+    override = os.environ.get("DJ_OPENVINO_DEVICE", "").strip().upper()
+    name = Path(model_path).name.lower() if model_path else ""
+
     providers: List = []
-    if "OpenVINOExecutionProvider" in available:
-        ov_dev = os.environ.get("DJ_OPENVINO_DEVICE", "GPU").strip().upper()
+    if "OpenVINOExecutionProvider" in available and override != "OFF":
         ov_cache = _openvino_cache_dir()
-        if ov_dev == "GPU":
-            providers.append(
-                (
-                    "OpenVINOExecutionProvider",
-                    {"device_type": "GPU", "precision": "FP16", "cache_dir": ov_cache},
-                )
-            )
-            providers.append(
-                (
-                    "OpenVINOExecutionProvider",
-                    {"device_type": "CPU", "cache_dir": ov_cache},
-                )
-            )
+        if override == "GPU":
+            providers.append(("OpenVINOExecutionProvider", {"device_type": "GPU", "precision": "FP16", "cache_dir": ov_cache}))
+            providers.append(("OpenVINOExecutionProvider", {"device_type": "CPU", "cache_dir": ov_cache}))
+        elif override == "CPU":
+            providers.append(("OpenVINOExecutionProvider", {"device_type": "CPU", "cache_dir": ov_cache}))
         else:
-            providers.append(
-                (
-                    "OpenVINOExecutionProvider",
-                    {"device_type": ov_dev, "cache_dir": ov_cache},
-                )
-            )
+            # Auto benchmark-tuned routing per model
+            if "scrfd_2.5g" in name:
+                # ORT-CPU beats both OV-CPU and OV-GPU on lightweight SCRFD-2.5G
+                pass
+            elif "det_10g" in name:
+                providers.append(("OpenVINOExecutionProvider", {"device_type": "GPU", "precision": "FP16", "cache_dir": ov_cache}))
+                providers.append(("OpenVINOExecutionProvider", {"device_type": "CPU", "cache_dir": ov_cache}))
+            else:
+                # Static-shape embedders fly on OV-CPU (AVX-512/VNNI, bit-exact 0.00000 diff)
+                providers.append(("OpenVINOExecutionProvider", {"device_type": "CPU", "cache_dir": ov_cache}))
     if "DmlExecutionProvider" in available:
         providers.append("DmlExecutionProvider")
     providers.append("CPUExecutionProvider")
@@ -145,7 +145,7 @@ def build_ort_session(model_path: str, num_threads: int = 4) -> ort.InferenceSes
     opts.enable_cpu_mem_arena = True
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-    for cand in preferred_ort_providers():
+    for cand in preferred_ort_providers(model_path):
         try:
             sess_providers = [cand, "CPUExecutionProvider"] if cand != "CPUExecutionProvider" else ["CPUExecutionProvider"]
             return ort.InferenceSession(model_path, sess_options=opts, providers=sess_providers)
@@ -611,12 +611,13 @@ class FaceEngine:
         recognizer_profile: str = "fast_mbf",
         enable_flip_tta: bool = True,
         video_timestamp_ms: Optional[int] = None,
+        score_thresh: float = 0.45,
     ) -> List[ExtractedFace]:
         self.ensure_loaded(model_mode, recognizer_profile, enable_flip_tta)
         assert self._detector is not None and self._embedder is not None
 
         h, w = img_bgr.shape[:2]
-        dets = self._detector.detect(img_bgr, score_thresh=0.45, nms_thresh=0.40)
+        dets = self._detector.detect(img_bgr, score_thresh=score_thresh, nms_thresh=0.40)
 
         # Adaptive SAHI Smart Zoom Pass:
         # Run overlapping tiles only on high-res group/crowd shots with small faces.
@@ -654,7 +655,7 @@ class FaceEngine:
                 tile = img_bgr[oy : oy + th, ox : ox + tw]
                 if tile.size == 0:
                     continue
-                tile_dets = self._detector.detect(tile, score_thresh=0.45, nms_thresh=0.40)
+                tile_dets = self._detector.detect(tile, score_thresh=score_thresh, nms_thresh=0.40)
                 for td in tile_dets:
                     shifted_kps = td.keypoints + np.array([ox, oy], dtype=np.float32)
                     combined.append(
