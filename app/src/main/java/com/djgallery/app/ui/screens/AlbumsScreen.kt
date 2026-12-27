@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FaceRetouchingOff
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
@@ -73,10 +74,12 @@ fun AlbumsScreen(
     favoritesCount: Int,
     videosCount: Int,
     trashCount: Int,
+    noFacesCount: Int = 0,
     onSortModeChange: (AlbumSortMode) -> Unit,
     onOpenFavorites: () -> Unit,
     onOpenVideos: () -> Unit,
     onOpenTrash: () -> Unit,
+    onOpenNoFaces: () -> Unit = {},
     onOpenCleanup: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenAlbum: (AlbumSummaryRow) -> Unit,
@@ -163,6 +166,14 @@ fun AlbumsScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    SmartCollectionChip(
+                        icon = Icons.Filled.FaceRetouchingOff,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        title = "No Faces",
+                        subtitle = "$noFacesCount scanned photos with 0 faces",
+                        onClick = onOpenNoFaces,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 

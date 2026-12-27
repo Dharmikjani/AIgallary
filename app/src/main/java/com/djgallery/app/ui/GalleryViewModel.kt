@@ -87,6 +87,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     val trashed: StateFlow<List<MediaEntity>> = mediaRepo.observeTrashed()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val noFaces: StateFlow<List<MediaEntity>> = settings
+        .flatMapLatest { s ->
+            app.database.mediaDao().observeNoFaces(s.recognizerProfile.modelVersion)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val albums: StateFlow<List<AlbumSummaryRow>> = combine(
         mediaRepo.observeAlbums(),
         settings
@@ -888,7 +894,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 if (rgb != null) {
                     val hash = PerceptualHash.computeDHash(rgb)
                     val sharpness = PerceptualHash.computeSharpness(rgb)
-                    hashed.add(HashedPhoto(media.mediaStoreId, hash, sharpness, media.dateTakenMs))
+                    val sig = PerceptualHash.computeThumbSignature(rgb)
+                    hashed.add(
+                        HashedPhoto(
+                            mediaStoreId = media.mediaStoreId,
+                            dHash = hash,
+                            sharpness = sharpness,
+                            dateTakenMs = media.dateTakenMs,
+                            width = rgb.width,
+                            height = rgb.height,
+                            thumbRgb = sig?.first,
+                            thumbUnit = sig?.second
+                        )
+                    )
                 }
                 if (idx % 5 == 0 || idx == images.lastIndex) {
                     _cleanupProgress.value = (idx + 1).toFloat() / images.size.toFloat()

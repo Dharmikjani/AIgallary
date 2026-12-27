@@ -802,6 +802,34 @@ def index_folder_files(folder_id: int, folder_path: Path) -> int:
         return _index_folder_files_impl(folder_id, folder_path)
 
 
+def _read_exif_date_ms(fpath: Path, fallback_mtime_sec: float) -> int:
+    """Extract real camera EXIF DateTimeOriginal/Digitized/DateTime, falling back to mtime."""
+    try:
+        from PIL import Image
+
+        with Image.open(str(fpath)) as img:
+            exif = img.getexif()
+            if exif:
+                raw = None
+                try:
+                    ifd = exif.get_ifd(0x8769)
+                    if ifd:
+                        raw = ifd.get(36867) or ifd.get(36868)
+                except Exception:
+                    pass
+                if not raw:
+                    raw = exif.get(36867) or exif.get(36868) or exif.get(306)
+                if raw:
+                    s = str(raw).strip().replace("\x00", "")
+                    if len(s) >= 19:
+                        dt = datetime.strptime(s[:19], "%Y:%m:%d %H:%M:%S")
+                        if 1995 <= dt.year <= 2035:
+                            return int(dt.timestamp() * 1000)
+    except Exception:
+        pass
+    return int(fallback_mtime_sec * 1000)
+
+
 def _index_folder_files_impl(folder_id: int, folder_path: Path) -> int:
     conn = connect()
     added = 0
@@ -818,7 +846,7 @@ def _index_folder_files_impl(folder_id: int, folder_path: Path) -> int:
                     continue
                 is_video = 1 if ext in VIDEO_EXTS else 0
                 album_name = fpath.parent.name or folder_path.name
-                date_ms = int(stat.st_mtime * 1000)
+                date_ms = int(stat.st_mtime * 1000) if is_video else _read_exif_date_ms(fpath, stat.st_mtime)
                 clutter = 1 if _is_clutter_path(fpath) else 0
                 existing = conn.execute("SELECT media_id, mtime_sec FROM media_items WHERE path = ?", (str(fpath),)).fetchone()
                 if existing is None:
@@ -1860,6 +1888,42 @@ def api_vector_lab_duplicates(
         )
     finally:
         conn.close()
+
+
+@app.post("/api/media/backfill-exif")
+def api_backfill_exif():
+    """Metadata-only pass: update date_taken_ms from real camera EXIF DateTimeOriginal without rescanning faces."""
+    t0 = time.perf_counter()
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT media_id, path, date_taken_ms, mtime_sec FROM media_items WHERE is_video = 0"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    updates: list[tuple[int, int]] = []
+    checked = 0
+    for r in rows:
+        p = Path(r["path"])
+        if not p.is_file():
+            continue
+        checked += 1
+        exif_ms = _read_exif_date_ms(p, float(r["mtime_sec"]))
+        cur_ms = int(r["date_taken_ms"] or 0)
+        if abs(exif_ms - cur_ms) > 60_000 and exif_ms != int(float(r["mtime_sec"]) * 1000):
+            updates.append((exif_ms, int(r["media_id"])))
+
+    if updates:
+        with DB_WRITE_LOCK:
+            conn = connect()
+            try:
+                conn.executemany("UPDATE media_items SET date_taken_ms = ? WHERE media_id = ?", updates)
+                conn.commit()
+            finally:
+                conn.close()
+
+    return {"checked": checked, "updated": len(updates), "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
 
 @app.get("/api/curation/export")

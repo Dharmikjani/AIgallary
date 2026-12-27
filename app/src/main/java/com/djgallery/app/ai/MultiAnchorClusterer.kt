@@ -1127,7 +1127,15 @@ class FaceClusteringManager(
                 else MultiAnchorClusteringCore.buildClusterPerson(pid, personMap[pid]?.name != null, coreMembers)
             }.toMutableList()
             mergeCloseUnnamedClusters(finalPersons, seededByPerson, constraints, cfg.mergeThreshold, cfg.samePhotoAllowSim, coreIds)
+            pruneClusterOutliers(
+                seededByPerson = seededByPerson,
+                coreIds = coreIds,
+                constraints = constraints,
+                minSimThresh = max(0.42f, cfg.assignThreshold + 0.04f),
+                reassignThresh = max(0.48f, cfg.mergeThreshold + 0.04f)
+            )
             personDao.deleteEmptyUnnamedPersons()
+            refreshSmartCovers(modelVersion)
         }
     }
 
@@ -1263,20 +1271,29 @@ class FaceClusteringManager(
                 val conflict = facesA.any { idB in constraints[it.faceId].orEmpty() } ||
                     facesB.any { idA in constraints[it.faceId].orEmpty() }
                 if (conflict) continue
-                if (MultiAnchorClusteringCore.clustersViolateSamePhoto(facesA, facesB, samePhotoAllowSim)) continue
+                val centSim = if (currentA.centroid != null && pB.centroid != null) {
+                    EdgeFaceEmbedder.cosineSimilarity(currentA.centroid, pB.centroid)
+                } else -1f
 
-                // Average-linkage over top-3 anchor pairs eliminates single-outlier snowballing
-                val pairSims = ArrayList<Float>(25)
-                for (a in currentA.anchors.take(5)) {
-                    for (b in pB.anchors.take(5)) {
+                // Average-linkage over diverse anchors eliminates single-outlier snowballing
+                val pairSims = ArrayList<Float>(currentA.anchors.size * pB.anchors.size)
+                for (a in currentA.anchors) {
+                    for (b in pB.anchors) {
                         pairSims.add(EdgeFaceEmbedder.cosineSimilarity(a.embedding, b.embedding))
                     }
                 }
                 pairSims.sortDescending()
                 val topCount = min(3, pairSims.size)
                 val avgTop = if (topCount > 0) pairSims.take(topCount).sum() / topCount else -1f
+                if (avgTop < mergeThreshold) continue
 
-                if (avgTop >= mergeThreshold) {
+                // Smart Same-Photo Merge Rule: allow ultra-high-confidence splits (>= 0.80 centroid & >= 0.50 top-anchor avg)
+                // caused by B612 / PicsArt / COLLAGE multi-panel photos or stray outliers.
+                if (MultiAnchorClusteringCore.clustersViolateSamePhoto(facesA, facesB, samePhotoAllowSim)) {
+                    if (!(centSim >= 0.80f && avgTop >= 0.50f)) continue
+                }
+
+                run {
                     val target = if (pB.isNamed && !currentA.isNamed) idB else idA
                     val source = if (target == idA) idB else idA
                     faceDao.reassignAllPersonFaces(listOf(source), target)
@@ -1299,6 +1316,134 @@ class FaceClusteringManager(
                 }
             }
         }
+    }
+
+    /**
+     * Safely evict auto-assigned faces that drifted far from their cluster core centroid
+     * (< minSimThresh) on clusters with >= 4 faces. Tries reassigning to a strongly matching
+     * cluster (>= reassignThresh), otherwise isolates into a clean 1-photo cluster.
+     */
+    private suspend fun pruneClusterOutliers(
+        seededByPerson: MutableMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>,
+        coreIds: Set<Long>,
+        constraints: Map<Long, Set<Long>>,
+        minSimThresh: Float = 0.42f,
+        reassignThresh: Float = 0.48f
+    ): Int {
+        val centroids = HashMap<Long, FloatArray>()
+        for ((pid, list) in seededByPerson) {
+            if (list.size < 2) continue
+            val cores = list.filter { it.faceId in coreIds || it.isLockedAssignment }
+            val ref = if (cores.size >= 3) cores else list
+            val dim = ref.first().embedding.size
+            val sum = FloatArray(dim)
+            for (f in ref) {
+                for (d in 0 until dim) sum[d] += f.embedding[d]
+            }
+            var normSq = 0f
+            for (d in 0 until dim) normSq += sum[d] * sum[d]
+            val norm = sqrt(normSq)
+            if (norm > 1e-8f) {
+                for (d in 0 until dim) sum[d] /= norm
+                centroids[pid] = sum
+            }
+        }
+        if (centroids.isEmpty()) return 0
+
+        val candPids = seededByPerson.entries.filter { it.value.size >= 3 && it.key in centroids }.map { it.key }
+        val evicted = ArrayList<Pair<Long, MultiAnchorClusteringCore.ClusterFace>>()
+        for (pid in seededByPerson.keys.toList()) {
+            val list = seededByPerson[pid] ?: continue
+            if (list.size < 4) continue
+            val cent = centroids[pid] ?: continue
+            val keep = mutableListOf<MultiAnchorClusteringCore.ClusterFace>()
+            val removed = mutableListOf<MultiAnchorClusteringCore.ClusterFace>()
+            for (cf in list) {
+                if (cf.isLockedAssignment || EdgeFaceEmbedder.cosineSimilarity(cf.embedding, cent) >= minSimThresh) {
+                    keep.add(cf)
+                } else {
+                    removed.add(cf)
+                }
+            }
+            if (keep.isNotEmpty() && removed.isNotEmpty()) {
+                seededByPerson[pid] = keep
+                for (cf in removed) evicted.add(pid to cf)
+            }
+        }
+        if (evicted.isEmpty()) return 0
+
+        for ((oldPid, cf) in evicted) {
+            val blocked = constraints[cf.faceId].orEmpty()
+            var bestPid: Long? = null
+            var bestSim = reassignThresh
+            for (cpid in candPids) {
+                if (cpid == oldPid || cpid in blocked) continue
+                val cent = centroids[cpid] ?: continue
+                val s = EdgeFaceEmbedder.cosineSimilarity(cf.embedding, cent)
+                if (s >= bestSim) {
+                    bestSim = s
+                    bestPid = cpid
+                }
+            }
+            val targetId = bestPid ?: personDao.insertPerson(PersonEntity())
+            seededByPerson.getOrPut(targetId) { mutableListOf() }.add(cf.copy(personId = targetId))
+            faceDao.updateFacesAssignment(listOf(cf.faceId), targetId, FaceEntity.SOURCE_AUTO)
+        }
+        return evicted.size
+    }
+
+    /**
+     * Pick a representative preview avatar per cluster using:
+     *   score = 0.65 * cosine_sim_to_centroid + 0.35 * qualityScore
+     * Prevents a sharp wrong outlier from becoming a person's preview photo.
+     */
+    suspend fun refreshSmartCovers(modelVersion: Int): Int = withContext(Dispatchers.Default) {
+        val personsById = personDao.getAllPersons().associateBy { it.personId }
+        val byPerson = faceDao.getAllActiveFaces()
+            .filter { it.modelVersion == modelVersion && it.personId != null && !it.isIgnored && it.embedding != null }
+            .groupBy { it.personId!! }
+        var updated = 0
+        for ((pid, faces) in byPerson) {
+            val embs = faces.mapNotNull { f ->
+                f.embedding?.let { b ->
+                    val v = EmbeddingCodec.decode(b)
+                    var ns = 0f
+                    for (x in v) ns += x * x
+                    val n = sqrt(ns)
+                    if (n > 1e-8f) Triple(f, v.let { arr -> FloatArray(arr.size) { arr[it] / n } }, f.qualityScore) else null
+                }
+            }
+            if (embs.isEmpty()) continue
+            val dim = embs.first().second.size
+            val sum = FloatArray(dim)
+            for ((_, v, _) in embs) {
+                for (d in 0 until dim) sum[d] += v[d]
+            }
+            var cns = 0f
+            for (d in 0 until dim) cns += sum[d] * sum[d]
+            val cn = sqrt(cns)
+            if (cn > 1e-8f) {
+                for (d in 0 until dim) sum[d] /= cn
+            }
+            val sims = embs.map { EdgeFaceEmbedder.cosineSimilarity(it.second, sum) }
+
+            val p = personsById[pid]
+            val curCover = p?.coverFaceId
+            if (p?.name != null && curCover != null) {
+                val curIdx = embs.indexOfFirst { it.first.faceId == curCover }
+                if (curIdx >= 0 && sims[curIdx] >= 0.50f) continue
+            }
+
+            val validIdxs = embs.indices.filter { sims[it] >= 0.55f }
+            val pool = if (validIdxs.isNotEmpty()) validIdxs else embs.indices.toList()
+            val bestIdx = pool.maxByOrNull { 0.65f * sims[it] + 0.35f * embs[it].third } ?: continue
+            val bestFid = embs[bestIdx].first.faceId
+            if (curCover != bestFid) {
+                personDao.setCoverFace(pid, bestFid)
+                updated++
+            }
+        }
+        updated
     }
 
     private suspend fun buildClusterPersons(

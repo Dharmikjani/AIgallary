@@ -903,6 +903,7 @@ const state = {
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button class="btn btn-primary" id="settingsAddBtn">+ Add Folder</button>
                 <button class="btn" id="refreshFoldersBtn">↻ Refresh Files</button>
+                <button class="btn" id="backfillExifBtn">📅 Fix EXIF Dates</button>
                 <button class="btn btn-danger" id="rescanAllBtn">Full Rescan</button>
               </div>
             </div>
@@ -952,6 +953,17 @@ const state = {
         };
         $("settingsAddBtn").onclick = addFolderInteractive;
         $("refreshFoldersBtn").onclick = async () => { const r = await api("/api/folders/refresh", { method: "POST" }); showSnackbar(`Found ${r.added_items} new items`); await refreshOverview(); render(); };
+        if ($("backfillExifBtn")) $("backfillExifBtn").onclick = () => safeAction(async () => {
+          $("backfillExifBtn").textContent = "Reading EXIF...";
+          $("backfillExifBtn").disabled = true;
+          try {
+            const r = await api("/api/media/backfill-exif", { method: "POST", timeoutMs: 120000 });
+            showSnackbar(`Updated ${r.updated} photo dates from EXIF (checked ${r.checked})`);
+          } finally {
+            $("backfillExifBtn").textContent = "📅 Fix EXIF Dates";
+            $("backfillExifBtn").disabled = false;
+          }
+        });
         $("rescanAllBtn").onclick = () => safeAction(async () => { await api("/api/scan/rescan", { method: "POST" }); showSnackbar("Full rescan started"); state.tab = "people"; await refreshOverview(); render(); });
         $("swVid").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ include_videos: !s.include_videos }) }); await refreshOverview(); render(); };
         $("swClut").onclick = async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ skip_clutter: !s.skip_clutter }) }); await refreshOverview(); render(); };

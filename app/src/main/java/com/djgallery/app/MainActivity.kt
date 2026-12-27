@@ -101,6 +101,7 @@ private sealed interface AlbumKind {
     data class Together(val personIds: List<Long>) : AlbumKind
     data object Favorites : AlbumKind
     data object Videos : AlbumKind
+    data object NoFaces : AlbumKind
     data object Trash : AlbumKind
 }
 
@@ -208,6 +209,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
     val clutterCount by viewModel.clutterCount.collectAsStateWithLifecycle()
     val favorites by viewModel.favorites.collectAsStateWithLifecycle()
     val videos by viewModel.videos.collectAsStateWithLifecycle()
+    val noFaces by viewModel.noFaces.collectAsStateWithLifecycle()
     val trashed by viewModel.trashed.collectAsStateWithLifecycle()
     val albums by viewModel.albums.collectAsStateWithLifecycle()
     val people by viewModel.people.collectAsStateWithLifecycle()
@@ -352,6 +354,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     favoritesCount = favorites.size,
                                     videosCount = videos.size,
                                     trashCount = trashed.size,
+                                    noFacesCount = noFaces.size,
                                     onSortModeChange = viewModel::setAlbumSortMode,
                                     onOpenFavorites = {
                                         viewModel.clearMediaSelection()
@@ -364,6 +367,10 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onOpenTrash = {
                                         viewModel.clearMediaSelection()
                                         backStack = backStack + AppOverlayRoute.Album("Trash", AlbumKind.Trash)
+                                    },
+                                    onOpenNoFaces = {
+                                        viewModel.clearMediaSelection()
+                                        backStack = backStack + AppOverlayRoute.Album("No Faces", AlbumKind.NoFaces)
                                     },
                                     onOpenCleanup = {
                                         viewModel.clearMediaSelection()
@@ -447,6 +454,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             }
                             AlbumKind.Favorites -> favorites
                             AlbumKind.Videos -> videos
+                            AlbumKind.NoFaces -> noFaces
                             AlbumKind.Trash -> trashed
                         }
                         val isTrash = overlay.kind == AlbumKind.Trash
