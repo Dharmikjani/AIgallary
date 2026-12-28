@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PersonOff
+import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.outlined.Edit
@@ -156,6 +157,7 @@ fun ViewerScreen(
     var showChrome by remember { mutableStateOf(true) }
     var showFacesOverlay by remember { mutableStateOf(false) }
     var manualDrawMode by remember { mutableStateOf(false) }
+    var viewRotationDeg by remember { mutableFloatStateOf(0f) }
     var isCurrentZoomed by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showRenameFileDialog by remember { mutableStateOf(false) }
@@ -195,6 +197,7 @@ fun ViewerScreen(
                     faces = if (page == pagerState.currentPage) faces else emptyList(),
                     showFacesOverlay = showFacesOverlay && page == pagerState.currentPage,
                     manualDrawMode = manualDrawMode && page == pagerState.currentPage,
+                    viewRotationDeg = if (page == pagerState.currentPage) viewRotationDeg else 0f,
                     onTapPhoto = { showChrome = !showChrome },
                     onSwipeDownClose = onBack,
                     onSwipeUpDetails = { showInfoSheet = true },
@@ -248,7 +251,23 @@ fun ViewerScreen(
                 }
 
                 if (!currentMedia.isVideo) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(end = 6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 6.dp)) {
+                        IconButton(
+                            onClick = {
+                                manualDrawMode = false
+                                viewRotationDeg = when (viewRotationDeg) {
+                                    0f -> -90f
+                                    -90f -> 90f
+                                    else -> 0f
+                                }
+                            }
+                        ) {
+                            Icon(
+                                Icons.Filled.ScreenRotation,
+                                contentDescription = "Rotate view",
+                                tint = if (viewRotationDeg != 0f) OneUiBlue else Color.White
+                            )
+                        }
                         FilterChip(
                             selected = showFacesOverlay,
                             onClick = {
@@ -607,6 +626,7 @@ private fun PhotoViewerPage(
     faces: List<FaceWithPersonRow>,
     showFacesOverlay: Boolean,
     manualDrawMode: Boolean,
+    viewRotationDeg: Float,
     onTapPhoto: () -> Unit,
     onSwipeDownClose: () -> Unit,
     onSwipeUpDetails: () -> Unit,
@@ -625,6 +645,10 @@ private fun PhotoViewerPage(
 
     LaunchedEffect(scale) {
         onZoomChanged(scale > 1.02f)
+    }
+    LaunchedEffect(viewRotationDeg) {
+        scale = 1f
+        offset = Offset.Zero
     }
 
     BoxWithConstraints(
@@ -748,12 +772,19 @@ private fun PhotoViewerPage(
             imgTop = 0f
         }
 
+        val rotFitScale = if (abs(viewRotationDeg) == 90f) {
+            min(boxW / max(1f, fittedH), boxH / max(1f, fittedW))
+        } else {
+            1f
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer(
-                    scaleX = scale,
-                    scaleY = scale,
+                    scaleX = scale * rotFitScale,
+                    scaleY = scale * rotFitScale,
+                    rotationZ = viewRotationDeg,
                     translationX = offset.x,
                     translationY = offset.y + dismissDragY
                 )
