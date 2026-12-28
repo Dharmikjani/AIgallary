@@ -1293,27 +1293,25 @@ class FaceClusteringManager(
                     if (!(centSim >= 0.80f && avgTop >= 0.50f)) continue
                 }
 
-                run {
-                    val target = if (pB.isNamed && !currentA.isNamed) idB else idA
-                    val source = if (target == idA) idB else idA
-                    faceDao.reassignAllPersonFaces(listOf(source), target)
-                    faceDao.moveNegativeConstraints(listOf(source), target)
-                    faceDao.deleteNegativeConstraintsForPersons(listOf(source))
-                    faceDao.deleteSelfNegativeConstraints(target)
-                    personDao.deletePersons(listOf(source))
+                val target = if (pB.isNamed && !currentA.isNamed) idB else idA
+                val source = if (target == idA) idB else idA
+                faceDao.reassignAllPersonFaces(listOf(source), target)
+                faceDao.moveNegativeConstraints(listOf(source), target)
+                faceDao.deleteNegativeConstraintsForPersons(listOf(source))
+                faceDao.deleteSelfNegativeConstraints(target)
+                personDao.deletePersons(listOf(source))
 
-                    val combined = (facesByPerson[target].orEmpty() + facesByPerson[source].orEmpty()).toMutableList()
-                    facesByPerson[target] = combined
-                    facesByPerson.remove(source)
-                    activeMap.remove(source)
-                    val coreCombined = combined.filter { it.faceId in coreIds || it.isLockedAssignment }
-                    activeMap[target] = MultiAnchorClusteringCore.buildClusterPerson(
-                        target,
-                        activeMap[target]?.isNamed == true,
-                        coreCombined
-                    )
-                    if (target == idB) break
-                }
+                val combined = (facesByPerson[target].orEmpty() + facesByPerson[source].orEmpty()).toMutableList()
+                facesByPerson[target] = combined
+                facesByPerson.remove(source)
+                activeMap.remove(source)
+                val coreCombined = combined.filter { it.faceId in coreIds || it.isLockedAssignment }
+                activeMap[target] = MultiAnchorClusteringCore.buildClusterPerson(
+                    target,
+                    activeMap[target]?.isNamed == true,
+                    coreCombined
+                )
+                if (target == idB) break
             }
         }
     }

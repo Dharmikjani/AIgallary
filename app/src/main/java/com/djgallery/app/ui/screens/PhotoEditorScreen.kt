@@ -164,9 +164,10 @@ fun PhotoEditorScreen(
                     .background(Color.Black)
                     .padding(12.dp)
             ) {
-                if (previewBitmap != null) {
+                val currentPreview = previewBitmap
+                if (currentPreview != null) {
                     Image(
-                        bitmap = previewBitmap.asImageBitmap(),
+                        bitmap = currentPreview.asImageBitmap(),
                         contentDescription = "Edited preview",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
