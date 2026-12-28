@@ -83,7 +83,7 @@ jobs:
 
           - **Size:** \`${SIZE_MB} MB\`
           - **SHA-256:** \`${SHA256}\`
-          - **Models included:** \`adaface_ir_101.onnx\`, \`det_10g.onnx\`, \`scrfd_2.5g_bnkps.onnx\`
+          - **Models included:** \`adaface_ir_101.onnx\`, \`w600k_mbf.onnx\`, \`det_10g.onnx\`, \`scrfd_2.5g_bnkps.onnx\`
 
           *Note: If an older build signed with a different debug keystore is already installed, uninstall it first if Android reports a signature conflict.*
           EOF

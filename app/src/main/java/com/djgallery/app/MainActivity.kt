@@ -117,6 +117,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingUndo by viewModel.pendingRejectionUndo.collectAsStateWithLifecycle()
+    val canUndoMerge by viewModel.canUndoMerge.collectAsStateWithLifecycle()
     val similarPrompt by viewModel.similarWrongFacesPrompt.collectAsStateWithLifecycle()
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -137,7 +138,9 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
     LaunchedEffect(statusBanner) {
         val msg = statusBanner
         if (msg != null) {
-            val canUndo = pendingUndo != null && msg.startsWith("Removed")
+            val canUndoRemoval = pendingUndo != null && msg.startsWith("Removed")
+            val canUndoMergeNow = canUndoMerge && msg.startsWith("Merged")
+            val canUndo = canUndoRemoval || canUndoMergeNow
             val result = if (canUndo) {
                 withTimeoutOrNull(5000L) {
                     snackbarHostState.showSnackbar(
@@ -155,9 +158,11 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                 )
             }
             viewModel.clearStatusBanner()
-            if (result == SnackbarResult.ActionPerformed && canUndo) {
+            if (result == SnackbarResult.ActionPerformed && canUndoRemoval) {
                 viewModel.undoLastRejection()
-            } else if (canUndo) {
+            } else if (result == SnackbarResult.ActionPerformed && canUndoMergeNow) {
+                viewModel.undoLastMerge()
+            } else if (canUndoRemoval) {
                 viewModel.clearRejectionUndo()
             }
         }
@@ -434,7 +439,19 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onSplitSamePhoto = viewModel::splitSamePhotoItem,
                                     onOpenSmartPairReview = viewModel::refreshSmartPairQueue,
                                     onAcceptSmartPair = viewModel::acceptSmartPair,
-                                    onRejectSmartPair = viewModel::rejectSmartPair
+                                    onRejectSmartPair = viewModel::rejectSmartPair,
+                                    duplicateClusterPairs = viewModel.duplicateClusterPairs.collectAsStateWithLifecycle().value,
+                                    duplicatePairsLoading = viewModel.duplicatePairsLoading.collectAsStateWithLifecycle().value,
+                                    canUndoMerge = canUndoMerge,
+                                    noFacesCount = noFaces.size,
+                                    onOpenNoFaces = {
+                                        viewModel.clearMediaSelection()
+                                        backStack = backStack + AppOverlayRoute.Album("No Faces", AlbumKind.NoFaces)
+                                    },
+                                    onRetryZeroFaces = viewModel::retryZeroFaces,
+                                    onOpenDuplicates = { viewModel.refreshDuplicateClusterPairs() },
+                                    onBulkPairAction = viewModel::bulkPairAction,
+                                    onUndoLastMerge = viewModel::undoLastMerge
                                 )
                             }
                         }

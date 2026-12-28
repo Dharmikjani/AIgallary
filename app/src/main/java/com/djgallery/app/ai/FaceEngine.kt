@@ -150,22 +150,47 @@ class FaceEngine(
         modelVersion: Int,
         det: ScrfdDetector,
         emb: EdgeFaceEmbedder,
-        videoTimestampMs: Long?
+        videoTimestampMs: Long?,
+        scoreThreshold: Float = 0.45f,
+        enableFlipTta: Boolean = true,
+        isExtremeRecognizer: Boolean = false
     ): List<Pair<FaceEntity, FloatArray>> {
-        var detections = det.detect(rgbImage, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
-        // Smart Zoom Pass (2-Step Detection): only for confirmed group photos (>= 3 faces)
-        // Run 2x2 overlapping tiles (55% size) to catch tiny back-row faces without slowing normal photos.
-        if (videoTimestampMs == null && detections.size >= 3 && max(rgbImage.width, rgbImage.height) >= 800) {
+        var detections = det.detect(rgbImage, scoreThreshold = scoreThreshold, nmsThreshold = 0.40f)
+        // Adaptive SAHI Smart Zoom Pass (Web parity):
+        // Trigger tiles only on high-res group/crowd shots with small faces.
+        // Uses 2x1 horizontal on wide landscapes / 1x2 vertical on tall portraits (half the cost of 2x2).
+        val minDetDim = detections.minOfOrNull { min(it.right - it.left, it.bottom - it.top) } ?: 999f
+        val needsZoom = videoTimestampMs == null &&
+            max(rgbImage.width, rgbImage.height) >= 960 &&
+            ((detections.size >= 3 && minDetDim < 75f) || detections.size >= 6)
+        if (needsZoom) {
             val iw = rgbImage.width
             val ih = rgbImage.height
-            val tw = (iw * 0.55f).roundToInt().coerceAtLeast(1)
-            val th = (ih * 0.55f).roundToInt().coerceAtLeast(1)
-            val offsets = listOf(
-                0 to 0,
-                max(0, iw - tw) to 0,
-                0 to max(0, ih - th),
-                max(0, iw - tw) to max(0, ih - th)
-            )
+            val ar = iw.toFloat() / max(1, ih).toFloat()
+            val (tw, th, offsets) = when {
+                ar >= 1.35f -> {
+                    val w = (iw * 0.60f).roundToInt().coerceAtLeast(1)
+                    Triple(w, ih, listOf(0 to 0, max(0, iw - w) to 0))
+                }
+                ar <= (1f / 1.35f) -> {
+                    val h = (ih * 0.60f).roundToInt().coerceAtLeast(1)
+                    Triple(iw, h, listOf(0 to 0, 0 to max(0, ih - h)))
+                }
+                else -> {
+                    val w = (iw * 0.55f).roundToInt().coerceAtLeast(1)
+                    val h = (ih * 0.55f).roundToInt().coerceAtLeast(1)
+                    Triple(
+                        w,
+                        h,
+                        listOf(
+                            0 to 0,
+                            max(0, iw - w) to 0,
+                            0 to max(0, ih - h),
+                            max(0, iw - w) to max(0, ih - h)
+                        )
+                    )
+                }
+            }
             val combined = ArrayList<DetectedFace>(detections)
             for ((ox, oy) in offsets) {
                 val tilePixels = IntArray(tw * th)
@@ -173,7 +198,7 @@ class FaceEngine(
                     System.arraycopy(rgbImage.argbPixels, (oy + row) * iw + ox, tilePixels, row * tw, tw)
                 }
                 val tileBuf = RgbImageBuffer(tw, th, tilePixels)
-                val tileDets = det.detect(tileBuf, scoreThreshold = 0.45f, nmsThreshold = 0.40f)
+                val tileDets = det.detect(tileBuf, scoreThreshold = scoreThreshold, nmsThreshold = 0.40f)
                 for (td in tileDets) {
                     combined.add(
                         DetectedFace(
@@ -219,7 +244,17 @@ class FaceEngine(
                 keypointsPx = effKps,
                 precomputedSharpness = sharpness
             )
-            val vector = emb.embed(aligned)
+            // Selective Flip TTA: always ON for Extreme AdaFace; for Fast MBF skip on crisp frontal shots
+            val doFlip = when {
+                !enableFlipTta -> false
+                isExtremeRecognizer -> true
+                else -> {
+                    val isCrispFrontal = minDim >= 64f && quality >= 0.65f && effScore >= 0.80f &&
+                        (boxW / max(1f, boxH)) <= 0.90f
+                    !isCrispFrontal
+                }
+            }
+            val vector = emb.embed(aligned, useFlipTta = doFlip)
 
             val kp = d.keypoints
             val entity = FaceEntity(
@@ -524,7 +559,9 @@ class FaceEngine(
         recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
         enableFlipTta: Boolean = true,
         skipClutter: Boolean = false,
-        includeVideos: Boolean = false
+        includeVideos: Boolean = false,
+        scoreThreshold: Float = 0.45f,
+        skipExactDupCheck: Boolean = false
     ): List<Long> = withContext(Dispatchers.Default) {
         val modelVersion = recognizerProfile.modelVersion
         if (media.isTrashed || (skipClutter && MediaRepository.isClutterItem(media))) {
@@ -566,7 +603,7 @@ class FaceEngine(
         // Exact duplicate skip: require non-zero dHash + sizeBytes + aspect ratio match
         val dHash = PerceptualHash.computeDHash(rgbImage)
         mediaDao.updateDHash(media.mediaStoreId, dHash)
-        if (dHash != 0L && media.sizeBytes > 0L) {
+        if (!skipExactDupCheck && dHash != 0L && media.sizeBytes > 0L) {
             val dup = mediaDao.findExactDuplicateScanned(dHash, media.sizeBytes, modelVersion, media.mediaStoreId)
             if (dup != null) {
                 val currAspect = rgbImage.width.toFloat() / max(1, rgbImage.height).toFloat()
@@ -615,7 +652,10 @@ class FaceEngine(
                 modelVersion = modelVersion,
                 det = detector!!,
                 emb = embedder!!,
-                videoTimestampMs = null
+                videoTimestampMs = null,
+                scoreThreshold = scoreThreshold,
+                enableFlipTta = enableFlipTta,
+                isExtremeRecognizer = recognizerProfile == RecognizerProfile.EXTREME_ADAFACE
             )
         }
         val newFaces = extracted.map { it.first }

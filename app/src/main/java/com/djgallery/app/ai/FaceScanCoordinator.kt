@@ -11,6 +11,7 @@ import android.util.Log
 import com.djgallery.app.data.local.MediaDao
 import com.djgallery.app.data.local.MediaEntity
 import com.djgallery.app.data.prefs.AppPreferences
+import com.djgallery.app.data.prefs.ScanSpeedMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -191,6 +192,95 @@ class FaceScanCoordinator(
         _isScanning.value = false
         _metrics.value = ScanMetrics()
         _statusMessage.value = "Paused"
+    }
+
+    /**
+     * Web parity: re-runs only previously scanned 0-face photos using SCRFD-10G at scoreThreshold=0.38
+     * (never rescans the whole library), then assigns any recovered faces incrementally.
+     */
+    fun retryZeroFaces(scoreThreshold: Float = 0.38f) {
+        if (scanJob?.isActive == true) return
+        val settings = preferences.settings.value
+        val activeModelVersion = settings.recognizerProfile.modelVersion
+        FaceIndexWorker.cancel(context)
+        preferences.setLastScanError(null)
+        _isScanning.value = true
+        _metrics.value = ScanMetrics()
+        _statusMessage.value = "Loading SCRFD-10G for 0-face retry..."
+        FaceScanForegroundService.start(context, "Loading SCRFD-10G for 0-face retry...")
+
+        scanJob = scope.launch {
+            val newFaceIds = ArrayList<Long>()
+            try {
+                val items = mediaDao.getNoFacesSnapshot(activeModelVersion)
+                if (items.isEmpty()) {
+                    _statusMessage.value = "No 0-face photos to retry"
+                    return@launch
+                }
+                faceEngine.warmupModels(
+                    speedMode = ScanSpeedMode.EXTREME,
+                    recognizerProfile = settings.recognizerProfile,
+                    enableFlipTta = settings.enableFlipTta
+                )
+                val startMs = SystemClock.elapsedRealtime()
+                _statusMessage.value = "10G Retry (${items.size} photos)..."
+
+                items.forEachIndexed { idx, item ->
+                    try {
+                        val ids = faceEngine.processSingleMedia(
+                            media = item,
+                            speedMode = ScanSpeedMode.EXTREME,
+                            recognizerProfile = settings.recognizerProfile,
+                            enableFlipTta = settings.enableFlipTta,
+                            skipClutter = false,
+                            includeVideos = false,
+                            scoreThreshold = scoreThreshold,
+                            skipExactDupCheck = true
+                        )
+                        newFaceIds.addAll(ids)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "10G retry skipped ${item.mediaStoreId}: ${t.message}")
+                    }
+                    val done = idx + 1
+                    val elapsedSec = ((SystemClock.elapsedRealtime() - startMs) / 1000f).coerceAtLeast(0.5f)
+                    val pps = done / elapsedSec
+                    val eta = formatEta(items.size - done, pps)
+                    _metrics.value = ScanMetrics(photosPerSec = pps, etaText = eta)
+                    _statusMessage.value = "10G Retry $done/${items.size} (+${newFaceIds.size} faces)"
+                    if (done % 5 == 0 || done == items.size) {
+                        FaceScanForegroundService.updateNotification(
+                            context,
+                            "10G Retry $done/${items.size} • +${newFaceIds.size} faces"
+                        )
+                    }
+                }
+
+                if (newFaceIds.isNotEmpty()) {
+                    _statusMessage.value = "Grouping ${newFaceIds.size} recovered faces..."
+                    faceEngine.clusteringManager.assignNewFacesIncremental(
+                        newFaceIds = newFaceIds,
+                        strictness = settings.strictness,
+                        modelVersion = activeModelVersion
+                    )
+                }
+                _statusMessage.value = "10G retry done (+${newFaceIds.size} faces)"
+            } catch (ce: CancellationException) {
+                _statusMessage.value = "Paused"
+                throw ce
+            } catch (t: Throwable) {
+                val msg = "10G retry failed: ${t.message ?: t.javaClass.simpleName}"
+                Log.e(TAG, msg, t)
+                preferences.setLastScanError(msg)
+                _statusMessage.value = null
+            } finally {
+                faceEngine.clusteringManager.clearIncrementalCache()
+                _isScanning.value = false
+                _metrics.value = ScanMetrics()
+                FaceScanForegroundService.stop(context)
+            }
+        }
     }
 
     private fun formatEta(remaining: Int, photosPerSec: Float): String? {

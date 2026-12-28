@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.djgallery.app.DJGalleryApplication
+import com.djgallery.app.ai.DuplicateClusterPair
 import com.djgallery.app.ai.DuplicateGroup
 import com.djgallery.app.ai.FaceEngine
 import com.djgallery.app.ai.FaceIndexWorker
@@ -189,6 +190,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _smartPairQueue = MutableStateFlow<List<SmartPairSuggestion>>(emptyList())
     val smartPairQueue: StateFlow<List<SmartPairSuggestion>> = _smartPairQueue.asStateFlow()
 
+    private val _duplicateClusterPairs = MutableStateFlow<List<DuplicateClusterPair>>(emptyList())
+    val duplicateClusterPairs: StateFlow<List<DuplicateClusterPair>> = _duplicateClusterPairs.asStateFlow()
+
+    private val _duplicatePairsLoading = MutableStateFlow(false)
+    val duplicatePairsLoading: StateFlow<Boolean> = _duplicatePairsLoading.asStateFlow()
+
+    private val _canUndoMerge = MutableStateFlow(false)
+    val canUndoMerge: StateFlow<Boolean> = _canUndoMerge.asStateFlow()
+
     // Duplicate & blur cleanup state
     private val _duplicateGroups = MutableStateFlow<List<DuplicateGroup>>(emptyList())
     val duplicateGroups: StateFlow<List<DuplicateGroup>> = _duplicateGroups.asStateFlow()
@@ -248,6 +258,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun pauseFaceScan() {
         scanCoordinator.pauseScan()
+    }
+
+    fun retryZeroFaces(scoreThreshold: Float = 0.38f) {
+        scanCoordinator.retryZeroFaces(scoreThreshold)
     }
 
     fun reclusterAll() {
@@ -577,8 +591,62 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val s = settings.value
             val res = clustering.mergePersons(sourceIds, targetId, s.strictness, s.recognizerProfile.modelVersion)
+            _canUndoMerge.value = clustering.hasMergeUndo()
             val suffix = if (res.autoPulledCount > 0) " (+${res.autoPulledCount} matching photos pulled)" else ""
             _statusBanner.value = "Merged ${res.mergedCount} clusters$suffix"
+        }
+    }
+
+    fun undoLastMerge() {
+        viewModelScope.launch {
+            val modelVersion = settings.value.recognizerProfile.modelVersion
+            val res = clustering.undoLastMerge(modelVersion)
+            _canUndoMerge.value = clustering.hasMergeUndo()
+            if (res != null) {
+                _statusBanner.value = "Undid merge — restored ${res.first} people (${res.second} faces) & blocked re-merge"
+                refreshDuplicateClusterPairs()
+            } else {
+                _statusBanner.value = "No recent merge to undo"
+            }
+        }
+    }
+
+    fun refreshDuplicateClusterPairs(minPhotos: Int = 5, minSim: Float = 0.55f) {
+        if (_duplicatePairsLoading.value) return
+        viewModelScope.launch {
+            _duplicatePairsLoading.value = true
+            try {
+                val s = settings.value
+                _duplicateClusterPairs.value = clustering.getDuplicateClusterPairs(
+                    strictness = s.strictness,
+                    modelVersion = s.recognizerProfile.modelVersion,
+                    minPhotos = minPhotos,
+                    minSim = minSim
+                )
+                _canUndoMerge.value = clustering.hasMergeUndo()
+            } finally {
+                _duplicatePairsLoading.value = false
+            }
+        }
+    }
+
+    fun bulkPairAction(merge: Boolean, pairs: List<Pair<Long, Long>>) {
+        if (pairs.isEmpty()) return
+        viewModelScope.launch {
+            val s = settings.value
+            val count = clustering.bulkPairAction(
+                merge = merge,
+                pairs = pairs,
+                strictness = s.strictness,
+                modelVersion = s.recognizerProfile.modelVersion
+            )
+            _canUndoMerge.value = clustering.hasMergeUndo()
+            _statusBanner.value = if (merge) {
+                "Merged $count duplicate group(s)"
+            } else {
+                "Blocked $count pair(s) as different people"
+            }
+            refreshDuplicateClusterPairs()
         }
     }
 
@@ -739,6 +807,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val s = settings.value
             val res = clustering.mergePersons(listOf(personB), personA, s.strictness, s.recognizerProfile.modelVersion)
+            _canUndoMerge.value = clustering.hasMergeUndo()
             _smartPairQueue.value = _smartPairQueue.value.filterNot {
                 it.personA == personB || it.personB == personB ||
                     (it.personA == personA && it.personB == personB)

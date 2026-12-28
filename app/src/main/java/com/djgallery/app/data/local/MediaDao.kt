@@ -73,6 +73,19 @@ interface MediaDao {
 
     @Query(
         """
+        SELECT m.* FROM media_items m
+        WHERE m.isTrashed = 0 AND m.isVideo = 0 AND m.faceScanStatus = 1
+          AND NOT EXISTS (
+              SELECT 1 FROM faces f
+              WHERE f.mediaStoreId = m.mediaStoreId AND f.isIgnored = 0 AND f.modelVersion = :modelVersion
+          )
+        ORDER BY m.dateTakenMs DESC, m.mediaStoreId DESC
+        """
+    )
+    suspend fun getNoFacesSnapshot(modelVersion: Int): List<MediaEntity>
+
+    @Query(
+        """
         SELECT * FROM media_items
         WHERE isTrashed = 0 AND bucketId = :bucketId
         ORDER BY dateTakenMs DESC, mediaStoreId DESC

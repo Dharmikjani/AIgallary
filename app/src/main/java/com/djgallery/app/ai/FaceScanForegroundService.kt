@@ -30,6 +30,19 @@ class FaceScanForegroundService : Service() {
         val app = applicationContext as DJGalleryApplication
         when (intent?.action) {
             ACTION_PAUSE -> {
+                // Satisfy Android 12–15 startForegroundService() contract even if STOP/PAUSE arrives before START completes
+                if (!isServiceRunning) {
+                    try {
+                        ensureChannel()
+                        val notif = buildNotification("Pausing scan...")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                        } else {
+                            startForeground(NOTIFICATION_ID, notif)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
                 app.faceScanCoordinator.pauseScan()
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -38,6 +51,18 @@ class FaceScanForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                if (!isServiceRunning) {
+                    try {
+                        ensureChannel()
+                        val notif = buildNotification("Stopping scan...")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                        } else {
+                            startForeground(NOTIFICATION_ID, notif)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isServiceRunning = false
@@ -167,6 +192,10 @@ class FaceScanForegroundService : Service() {
                 .build()
 
         fun start(context: Context, text: String) {
+            if (isServiceRunning) {
+                updateNotification(context, text)
+                return
+            }
             try {
                 val intent = Intent(context, FaceScanForegroundService::class.java)
                     .setAction(ACTION_START)
@@ -178,14 +207,13 @@ class FaceScanForegroundService : Service() {
         }
 
         fun updateNotification(context: Context, text: String) {
+            // NEVER call startForegroundService() from updateNotification() — avoids Android 15
+            // ForegroundServiceDidNotStartInTimeException when scan pauses/finishes quickly.
+            if (!isServiceRunning) return
             try {
-                if (isServiceRunning) {
-                    ensureChannel(context)
-                    val manager = context.getSystemService(NotificationManager::class.java)
-                    manager?.notify(NOTIFICATION_ID, buildNotification(context, text))
-                } else {
-                    start(context, text)
-                }
+                ensureChannel(context)
+                val manager = context.getSystemService(NotificationManager::class.java)
+                manager?.notify(NOTIFICATION_ID, buildNotification(context, text))
             } catch (_: Throwable) {
             }
         }

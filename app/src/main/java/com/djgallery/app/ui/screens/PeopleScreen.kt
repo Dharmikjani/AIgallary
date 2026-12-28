@@ -44,6 +44,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.work.WorkInfo
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.djgallery.app.ai.DuplicateClusterPair
 import com.djgallery.app.ai.SamePhotoDuplicateItem
 import com.djgallery.app.ai.ScanMetrics
 import com.djgallery.app.ai.SmartPairSuggestion
@@ -126,7 +129,16 @@ fun PeopleScreen(
     onSplitSamePhoto: (SamePhotoDuplicateItem) -> Unit = {},
     onOpenSmartPairReview: () -> Unit = {},
     onAcceptSmartPair: (Long, Long) -> Unit = { _, _ -> },
-    onRejectSmartPair: (Long, Long) -> Unit = { _, _ -> }
+    onRejectSmartPair: (Long, Long) -> Unit = { _, _ -> },
+    duplicateClusterPairs: List<DuplicateClusterPair> = emptyList(),
+    duplicatePairsLoading: Boolean = false,
+    canUndoMerge: Boolean = false,
+    noFacesCount: Int = 0,
+    onOpenNoFaces: () -> Unit = {},
+    onRetryZeroFaces: () -> Unit = {},
+    onOpenDuplicates: () -> Unit = {},
+    onBulkPairAction: (Boolean, List<Pair<Long, Long>>) -> Unit = { _, _ -> },
+    onUndoLastMerge: () -> Unit = {}
 ) {
     var selectedPersonIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var selectedPersonCache by remember { mutableStateOf<Map<Long, PersonSummaryRow>>(emptyMap()) }
@@ -135,6 +147,7 @@ fun PeopleScreen(
     var showScanSetupDialog by remember { mutableStateOf(false) }
     var showSamePhotoSheet by remember { mutableStateOf(false) }
     var showSmartPairDialog by remember { mutableStateOf(false) }
+    var showDuplicatesSheet by remember { mutableStateOf(false) }
     var pairIdx by remember { mutableStateOf(0) }
     val mergeMode = selectedPersonIds.isNotEmpty()
     val context = LocalContext.current
@@ -229,7 +242,16 @@ fun PeopleScreen(
                             pairIdx = 0
                             onOpenSmartPairReview()
                             showSmartPairDialog = true
-                        }
+                        },
+                        noFacesCount = noFacesCount,
+                        canUndoMerge = canUndoMerge,
+                        onOpenDuplicates = {
+                            onOpenDuplicates()
+                            showDuplicatesSheet = true
+                        },
+                        onOpenNoFaces = onOpenNoFaces,
+                        onRetryZeroFaces = onRetryZeroFaces,
+                        onUndoLastMerge = onUndoLastMerge
                     )
                 }
 
@@ -509,6 +531,18 @@ fun PeopleScreen(
         )
     }
 
+    if (showDuplicatesSheet) {
+        DuplicatePeopleSheet(
+            pairs = duplicateClusterPairs,
+            isLoading = duplicatePairsLoading,
+            canUndoMerge = canUndoMerge,
+            onBulkAction = onBulkPairAction,
+            onUndoLastMerge = onUndoLastMerge,
+            onRefresh = onOpenDuplicates,
+            onDismiss = { showDuplicatesSheet = false }
+        )
+    }
+
     if (showUnreviewedSheet) {
         ModalBottomSheet(onDismissRequest = { showUnreviewedSheet = false }) {
             Column(
@@ -723,7 +757,13 @@ private fun OfflineAiStatusCard(
     onToggleMinPhotosFilter: (Int) -> Unit,
     onOpenUnreviewed: () -> Unit,
     onOpenSamePhoto: () -> Unit,
-    onOpenSmartPair: () -> Unit
+    onOpenSmartPair: () -> Unit,
+    noFacesCount: Int = 0,
+    canUndoMerge: Boolean = false,
+    onOpenDuplicates: () -> Unit = {},
+    onOpenNoFaces: () -> Unit = {},
+    onRetryZeroFaces: () -> Unit = {},
+    onUndoLastMerge: () -> Unit = {}
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -884,6 +924,32 @@ private fun OfflineAiStatusCard(
                     onClick = onOpenSmartPair,
                     label = { Text("Smart Review") }
                 )
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenDuplicates,
+                    label = { Text("Duplicates") }
+                )
+                if (noFacesCount > 0) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onOpenNoFaces,
+                        label = { Text("No Faces ($noFacesCount)") }
+                    )
+                    if (!isRunning) {
+                        FilterChip(
+                            selected = false,
+                            onClick = onRetryZeroFaces,
+                            label = { Text("Retry 0-face (10G)") }
+                        )
+                    }
+                }
+                if (canUndoMerge) {
+                    FilterChip(
+                        selected = true,
+                        onClick = onUndoLastMerge,
+                        label = { Text("Undo Merge") }
+                    )
+                }
             }
 
             Text(
@@ -1124,4 +1190,241 @@ private fun MergeTargetDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun DuplicatePeopleSheet(
+    pairs: List<DuplicateClusterPair>,
+    isLoading: Boolean,
+    canUndoMerge: Boolean,
+    onBulkAction: (Boolean, List<Pair<Long, Long>>) -> Unit,
+    onUndoLastMerge: () -> Unit,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var minSimFilter by remember { mutableStateOf(0.70f) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val filtered = remember(pairs, minSimFilter) {
+        pairs.filter { it.similarity >= minSimFilter }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Duplicate People (${filtered.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (canUndoMerge) {
+                        TextButton(onClick = onUndoLastMerge) {
+                            Text("Undo Merge")
+                        }
+                    }
+                    IconButton(onClick = onRefresh, enabled = !isLoading) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh duplicates")
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(0.90f to "90%+", 0.70f to "70%+", 0.55f to "55%+").forEach { (thr, label) ->
+                    FilterChip(
+                        selected = minSimFilter == thr,
+                        onClick = {
+                            minSimFilter = thr
+                            selectedKeys = emptySet()
+                        },
+                        label = { Text(label) }
+                    )
+                }
+                if (filtered.isNotEmpty()) {
+                    val allKeys = filtered.map { "${it.personA}_${it.personB}" }.toSet()
+                    val allSelected = allKeys.all { it in selectedKeys }
+                    FilterChip(
+                        selected = allSelected,
+                        onClick = {
+                            selectedKeys = if (allSelected) emptySet() else allKeys
+                        },
+                        label = { Text(if (allSelected) "Clear All" else "Select All") }
+                    )
+                }
+            }
+
+            if (selectedKeys.isNotEmpty()) {
+                val chosenPairs = filtered
+                    .filter { "${it.personA}_${it.personB}" in selectedKeys }
+                    .map { it.personA to it.personB }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            selectedKeys = emptySet()
+                            onBulkAction(true, chosenPairs)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Merge Selected (${chosenPairs.size})")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            selectedKeys = emptySet()
+                            onBulkAction(false, chosenPairs)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Not Same (${chosenPairs.size})")
+                    }
+                }
+            }
+
+            if (isLoading) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp)
+                ) {
+                    CircularProgressIndicator()
+                }
+            } else if (filtered.isEmpty()) {
+                Text(
+                    text = "No duplicate cluster pairs found at ${(minSimFilter * 100).toInt()}%+ similarity!",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 24.dp)
+                )
+            } else {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(380.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    filtered.forEach { pair ->
+                        val key = "${pair.personA}_${pair.personB}"
+                        val isChecked = key in selectedKeys
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            tonalElevation = if (isChecked) 4.dp else 1.dp,
+                            color = if (isChecked) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedKeys = if (isChecked) selectedKeys - key else selectedKeys + key
+                                }
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedKeys = if (checked) selectedKeys + key else selectedKeys - key
+                                        }
+                                    )
+                                    DuplicateAvatar(uri = pair.coverUriA, crop = pair.coverCropA, context = context)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = pair.nameA,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text("${pair.photoCountA} photos", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    Text(
+                                        text = "${(pair.similarity * 100).toInt()}%",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Column(horizontalAlignment = Alignment.End, modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = pair.nameB,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text("${pair.photoCountB} photos", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    DuplicateAvatar(uri = pair.coverUriB, crop = pair.coverCropB, context = context)
+                                }
+
+                                if (pair.clashCount > 0) {
+                                    val worstPct = pair.worstClashSim?.let { "${(it * 100).toInt()}%" } ?: "?"
+                                    val badge = if (pair.collageLikely) {
+                                        "Collage/B612/Mirror likely (${pair.clashCount} shared, lowest $worstPct)"
+                                    } else {
+                                        "Blocked by ${pair.clashCount} same-photo clashes (lowest $worstPct)"
+                                    }
+                                    Text(
+                                        text = badge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (pair.collageLikely) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(start = 12.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuplicateAvatar(
+    uri: String?,
+    crop: FloatArray?,
+    context: android.content.Context
+) {
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surface)
+    ) {
+        if (uri != null) {
+            val transforms = remember(uri, crop) {
+                if (crop != null && crop.size == 4) {
+                    listOf(FaceCropTransformation(crop[0], crop[1], crop[2], crop[3]))
+                } else emptyList()
+            }
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(uri)
+                    .size(160)
+                    .transformations(transforms)
+                    .build(),
+                contentDescription = "Face",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
 }

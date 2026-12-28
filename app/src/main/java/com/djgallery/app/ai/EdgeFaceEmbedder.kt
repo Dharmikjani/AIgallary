@@ -46,12 +46,13 @@ class EdgeFaceEmbedder(
         enableFlipTta = enableFlipTta
     )
 
-    fun embed(alignedFace: RgbImageBuffer): FloatArray {
+    fun embed(alignedFace: RgbImageBuffer, useFlipTta: Boolean? = null): FloatArray {
         require(alignedFace.width == FaceAligner.ALIGNED_SIZE && alignedFace.height == FaceAligner.ALIGNED_SIZE) {
             "Expected ${FaceAligner.ALIGNED_SIZE}x${FaceAligner.ALIGNED_SIZE} aligned face"
         }
         val orig = runSingle(alignedFace, flipHorizontal = false)
-        if (!enableFlipTta) {
+        val doFlip = useFlipTta ?: enableFlipTta
+        if (!doFlip) {
             return l2Normalize(orig)
         }
         val flipped = runSingle(alignedFace, flipHorizontal = true)

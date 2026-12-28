@@ -37,6 +37,12 @@ MODELS = [
         "size": 260_704_652,
         "sha256": "F2EB07D03DE0AF560A82E1214DF799FEC5E09375D43521E2868F9DC387E5A43E",
     },
+    {
+        "name": "w600k_mbf.onnx",
+        "url": "https://huggingface.co/deepghs/insightface/resolve/main/buffalo_s/w600k_mbf.onnx",
+        "size": 13_616_099,
+        "sha256": "9CC6E4A75F0E2BF0B1AED94578F144D15175F357BDC05E815E5C4A02B319EB4F",
+    },
 ]
 
 

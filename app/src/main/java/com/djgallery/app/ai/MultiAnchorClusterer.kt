@@ -528,6 +528,29 @@ data class SamePhotoDuplicateItem(
     val likelyCollage: Boolean
 )
 
+data class MergeUndoSnapshot(
+    val persons: List<PersonEntity>,
+    val faceAssignments: List<Triple<Long, Long, Int>>,
+    val blockedPairs: List<Pair<Long, Long>>
+)
+
+data class DuplicateClusterPair(
+    val personA: Long,
+    val nameA: String,
+    val photoCountA: Int,
+    val coverUriA: String?,
+    val coverCropA: FloatArray?,
+    val personB: Long,
+    val nameB: String,
+    val photoCountB: Int,
+    val coverUriB: String?,
+    val coverCropB: FloatArray?,
+    val similarity: Float,
+    val clashCount: Int,
+    val collageLikely: Boolean,
+    val worstClashSim: Float?
+)
+
 data class SmartPairSuggestion(
     val personA: Long,
     val nameA: String,
@@ -558,6 +581,10 @@ class FaceClusteringManager(
     )
 
     private var incCache: IncrementalClusterCache? = null
+    @Volatile
+    private var lastMergeSnapshot: MergeUndoSnapshot? = null
+
+    fun hasMergeUndo(): Boolean = lastMergeSnapshot != null
 
     fun clearIncrementalCache() {
         incCache = null
@@ -742,6 +769,8 @@ class FaceClusteringManager(
             val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
             val toMerge = sourceIds.filter { it != targetId }.distinct()
             if (toMerge.isEmpty()) return@withContext MergeResult(0, 0)
+
+            lastMergeSnapshot = captureMergeSnapshot(toMerge + targetId, toMerge.map { it to targetId }, modelVersion)
 
             toMerge.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
                 faceDao.reassignAllPersonFaces(chunk, targetId)
@@ -947,14 +976,22 @@ class FaceClusteringManager(
     ) = mutex.withLock {
         incCache = null
         withContext(Dispatchers.Default) {
-            val facesA = faceDao.getFacesByPerson(personA).filter { it.modelVersion == modelVersion }
-            val facesB = faceDao.getFacesByPerson(personB).filter { it.modelVersion == modelVersion }
-            for (fa in facesA) {
-                faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fa.faceId, blockedPersonId = personB))
-            }
-            for (fb in facesB) {
-                faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fb.faceId, blockedPersonId = personA))
-            }
+            rejectClusterPairUnlocked(personA, personB, modelVersion)
+        }
+    }
+
+    private suspend fun rejectClusterPairUnlocked(
+        personA: Long,
+        personB: Long,
+        modelVersion: Int
+    ) {
+        val facesA = faceDao.getFacesByPerson(personA).filter { it.modelVersion == modelVersion }
+        val facesB = faceDao.getFacesByPerson(personB).filter { it.modelVersion == modelVersion }
+        for (fa in facesA) {
+            faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fa.faceId, blockedPersonId = personB))
+        }
+        for (fb in facesB) {
+            faceDao.insertNegativeConstraint(NegativeConstraintEntity(faceId = fb.faceId, blockedPersonId = personA))
         }
     }
 
@@ -1442,6 +1479,233 @@ class FaceClusteringManager(
             }
         }
         updated
+    }
+
+    private suspend fun captureMergeSnapshot(
+        personIds: List<Long>,
+        pairs: List<Pair<Long, Long>>,
+        modelVersion: Int
+    ): MergeUndoSnapshot {
+        val pidSet = personIds.toSet()
+        val persons = personDao.getAllPersons().filter { it.personId in pidSet }
+        val faceAssignments = faceDao.getAllActiveFaces()
+            .filter { it.modelVersion == modelVersion && it.personId != null && it.personId in pidSet }
+            .map { Triple(it.faceId, it.personId!!, it.assignmentSource) }
+        return MergeUndoSnapshot(persons = persons, faceAssignments = faceAssignments, blockedPairs = pairs)
+    }
+
+    suspend fun undoLastMerge(modelVersion: Int): Pair<Int, Int>? = mutex.withLock {
+        val snap = lastMergeSnapshot ?: return@withLock null
+        lastMergeSnapshot = null
+        incCache = null
+        withContext(Dispatchers.Default) {
+            for (p in snap.persons) {
+                personDao.insertPerson(p)
+            }
+            for ((fid, pid, src) in snap.faceAssignments) {
+                faceDao.updateFaceAssignment(fid, pid, src)
+            }
+            for ((a, b) in snap.blockedPairs) {
+                if (a != b) {
+                    rejectClusterPairUnlocked(a, b, modelVersion)
+                }
+            }
+            snap.persons.size to snap.faceAssignments.size
+        }
+    }
+
+    /**
+     * Web Vector Lab parity: returns duplicate cluster pairs sorted by 512-D cosine similarity
+     * with exact still-photo clash count & collage detection.
+     */
+    suspend fun getDuplicateClusterPairs(
+        strictness: StrictnessLevel,
+        modelVersion: Int,
+        minPhotos: Int = 5,
+        minSim: Float = 0.55f,
+        limit: Int = 80
+    ): List<DuplicateClusterPair> = withContext(Dispatchers.Default) {
+        val cfg = ModelClusterThresholds.forModel(modelVersion, strictness)
+        val mediaById = mediaDao?.getAllSnapshot()?.associateBy { it.mediaStoreId }.orEmpty()
+        val personsById = personDao.getAllPersons().associateBy { it.personId }
+        val allFaces = faceDao.getAllActiveFaces()
+            .filter { it.modelVersion == modelVersion && it.personId != null && it.embedding != null && !it.isIgnored }
+        val byPerson = allFaces.groupBy { it.personId!! }
+            .filter { (_, list) -> list.map { it.mediaStoreId }.distinct().size >= minPhotos }
+        if (byPerson.size < 2) return@withContext emptyList()
+
+        val collageWords = listOf("collage", "b612", "picsart", "grid", "mirror", "split", "picjoin", "photoframe")
+        val constraints = faceDao.getAllNegativeConstraints()
+            .groupBy({ it.faceId }, { it.blockedPersonId })
+            .mapValues { it.value.toSet() }
+
+        val pids = byPerson.entries
+            .sortedByDescending { it.value.map { f -> f.mediaStoreId }.distinct().size }
+            .take(250)
+            .map { it.key }
+
+        val centroids = HashMap<Long, FloatArray>()
+        val coverInfo = HashMap<Long, Pair<String?, FloatArray?>>()
+        val stillByPersonMedia = HashMap<Long, Map<Long, List<Pair<String, FloatArray>>>>()
+        val photoCounts = HashMap<Long, Int>()
+
+        for (pid in pids) {
+            val faces = byPerson[pid].orEmpty()
+            photoCounts[pid] = faces.map { it.mediaStoreId }.distinct().size
+            val vecs = faces.mapNotNull { f ->
+                f.embedding?.let { b ->
+                    val v = EdgeFaceEmbedder.l2Normalize(EmbeddingCodec.decode(b))
+                    f to v
+                }
+            }
+            if (vecs.isEmpty()) continue
+            val dim = vecs.first().second.size
+            val sum = FloatArray(dim)
+            for ((_, v) in vecs) {
+                for (d in 0 until dim) sum[d] += v[d]
+            }
+            centroids[pid] = EdgeFaceEmbedder.l2Normalize(sum)
+
+            val savedCoverId = personsById[pid]?.coverFaceId
+            val coverFace = faces.firstOrNull { it.faceId == savedCoverId }
+                ?: faces.maxByOrNull { it.qualityScore }
+            val coverUri = coverFace?.let { mediaById[it.mediaStoreId]?.contentUri }
+            val coverCrop = coverFace?.let { floatArrayOf(it.leftNorm, it.topNorm, it.rightNorm, it.bottomNorm) }
+            coverInfo[pid] = coverUri to coverCrop
+
+            val mMap = HashMap<Long, MutableList<Pair<String, FloatArray>>>()
+            for ((f, v) in vecs) {
+                val m = mediaById[f.mediaStoreId]
+                if (m != null && !m.isVideo) {
+                    mMap.getOrPut(f.mediaStoreId) { mutableListOf() }.add(m.displayName to v)
+                }
+            }
+            stillByPersonMedia[pid] = mMap
+        }
+
+        val rawPairs = ArrayList<Triple<Float, Long, Long>>()
+        for (i in pids.indices) {
+            val pa = pids[i]
+            val ca = centroids[pa] ?: continue
+            val fa = byPerson[pa].orEmpty()
+            for (j in (i + 1) until pids.size) {
+                val pb = pids[j]
+                val cb = centroids[pb] ?: continue
+                val sim = EdgeFaceEmbedder.cosineSimilarity(ca, cb)
+                if (sim < minSim) continue
+                val fb = byPerson[pb].orEmpty()
+                if (fa.any { pb in constraints[it.faceId].orEmpty() } || fb.any { pa in constraints[it.faceId].orEmpty() }) {
+                    continue
+                }
+                rawPairs.add(Triple(sim, pa, pb))
+            }
+        }
+        rawPairs.sortByDescending { it.first }
+
+        rawPairs.take(limit).map { (sim, idA0, idB0) ->
+            val pA0 = personsById[idA0]
+            val pB0 = personsById[idB0]
+            val cA0 = photoCounts[idA0] ?: 0
+            val cB0 = photoCounts[idB0] ?: 0
+            val swap = (pB0?.name != null && pA0?.name == null) ||
+                ((pA0?.name != null) == (pB0?.name != null) && cB0 > cA0)
+            val pa = if (swap) idB0 else idA0
+            val pb = if (swap) idA0 else idB0
+
+            val mapA = stillByPersonMedia[pa].orEmpty()
+            val mapB = stillByPersonMedia[pb].orEmpty()
+            val shared = mapA.keys.intersect(mapB.keys)
+            var clashCount = 0
+            var collageHits = 0
+            var worst: Float? = null
+            for (mid in shared) {
+                for ((fnA, va) in mapA[mid].orEmpty()) {
+                    for ((_, vb) in mapB[mid].orEmpty()) {
+                        val ps = EdgeFaceEmbedder.cosineSimilarity(va, vb)
+                        if (ps < cfg.samePhotoAllowSim) {
+                            clashCount++
+                            if (worst == null || ps < worst) worst = ps
+                            val low = fnA.lowercase()
+                            if (collageWords.any { low.contains(it) }) collageHits++
+                        }
+                    }
+                }
+            }
+            DuplicateClusterPair(
+                personA = pa,
+                nameA = personsById[pa]?.name ?: "Person #$pa",
+                photoCountA = photoCounts[pa] ?: 0,
+                coverUriA = coverInfo[pa]?.first,
+                coverCropA = coverInfo[pa]?.second,
+                personB = pb,
+                nameB = personsById[pb]?.name ?: "Person #$pb",
+                photoCountB = photoCounts[pb] ?: 0,
+                coverUriB = coverInfo[pb]?.first,
+                coverCropB = coverInfo[pb]?.second,
+                similarity = sim,
+                clashCount = clashCount,
+                collageLikely = collageHits > 0,
+                worstClashSim = worst
+            )
+        }
+    }
+
+    /**
+     * Atomic bulk merge (with transitive Union-Find + single undo snapshot) or bulk reject.
+     */
+    suspend fun bulkPairAction(
+        merge: Boolean,
+        pairs: List<Pair<Long, Long>>,
+        strictness: StrictnessLevel,
+        modelVersion: Int
+    ): Int = mutex.withLock {
+        if (pairs.isEmpty()) return@withLock 0
+        incCache = null
+        withContext(Dispatchers.Default) {
+            if (!merge) {
+                for ((a, b) in pairs) {
+                    rejectClusterPairUnlocked(a, b, modelVersion)
+                }
+                return@withContext pairs.size
+            }
+            val involved = pairs.flatMap { listOf(it.first, it.second) }.distinct()
+            lastMergeSnapshot = captureMergeSnapshot(involved, pairs, modelVersion)
+
+            val parent = involved.associateWith { it }.toMutableMap()
+            fun find(x: Long): Long {
+                var r = x
+                while (parent[r] != r) r = parent[r] ?: r
+                var c = x
+                while (parent[c] != r) {
+                    val nxt = parent[c] ?: r
+                    parent[c] = r
+                    c = nxt
+                }
+                return r
+            }
+            for ((a, b) in pairs) {
+                val ra = find(a)
+                val rb = find(b)
+                if (ra != rb) parent[rb] = ra
+            }
+            val groups = involved.groupBy { find(it) }
+            var mergedCount = 0
+            for ((rootId, members) in groups) {
+                val sources = members.filter { it != rootId }
+                if (sources.isEmpty()) continue
+                sources.chunked(SQL_CHUNK_SIZE).forEach { chunk ->
+                    faceDao.reassignAllPersonFaces(chunk, rootId)
+                    faceDao.moveNegativeConstraints(chunk, rootId)
+                    faceDao.deleteNegativeConstraintsForPersons(chunk)
+                    personDao.deletePersons(chunk)
+                }
+                faceDao.deleteSelfNegativeConstraints(rootId)
+                mergedCount += sources.size
+            }
+            personDao.deleteEmptyUnnamedPersons()
+            refreshSmartCovers(modelVersion)
+            mergedCount
+        }
     }
 
     private suspend fun buildClusterPersons(

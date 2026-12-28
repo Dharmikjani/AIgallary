@@ -19,7 +19,7 @@ class PerceptualHashTest {
         val softerPixels = IntArray(64 * 64) { idx ->
             val x = idx % 64
             val y = idx / 64
-            val v = if (((x / 8) + (y / 8)) % 2 == 0) 180 else 75
+            val v = if (((x / 8) + (y / 8)) % 2 == 0) 220 else 35
             (0xFF shl 24) or (v shl 16) or (v shl 8) or v
         }
         val differentPixels = IntArray(64 * 64) { idx ->
@@ -32,9 +32,22 @@ class PerceptualHashTest {
         val softerImg = RgbImageBuffer(64, 64, softerPixels)
         val diffImg = RgbImageBuffer(64, 64, differentPixels)
 
-        val hSharp = HashedPhoto(1L, PerceptualHash.computeDHash(sharpImg), PerceptualHash.computeSharpness(sharpImg), 1000L)
-        val hSoft = HashedPhoto(2L, PerceptualHash.computeDHash(softerImg), PerceptualHash.computeSharpness(softerImg), 2000L)
-        val hDiff = HashedPhoto(3L, PerceptualHash.computeDHash(diffImg), PerceptualHash.computeSharpness(diffImg), 3000L)
+        val sharpSig = PerceptualHash.computeThumbSignature(sharpImg)
+        val softSig = PerceptualHash.computeThumbSignature(softerImg)
+        val diffSig = PerceptualHash.computeThumbSignature(diffImg)
+
+        val hSharp = HashedPhoto(
+            1L, PerceptualHash.computeDHash(sharpImg), PerceptualHash.computeSharpness(sharpImg), 1000L,
+            64, 64, sharpSig?.first, sharpSig?.second
+        )
+        val hSoft = HashedPhoto(
+            2L, PerceptualHash.computeDHash(softerImg), PerceptualHash.computeSharpness(softerImg), 2000L,
+            64, 64, softSig?.first, softSig?.second
+        )
+        val hDiff = HashedPhoto(
+            3L, PerceptualHash.computeDHash(diffImg), PerceptualHash.computeSharpness(diffImg), 3000L,
+            64, 64, diffSig?.first, diffSig?.second
+        )
 
         assertTrue(hSharp.sharpness > hSoft.sharpness)
         val groups = PerceptualHash.groupNearDuplicates(listOf(hSharp, hSoft, hDiff))
