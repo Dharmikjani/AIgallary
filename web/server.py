@@ -1723,17 +1723,150 @@ def api_trash_media(payload: TrashIn):
     return {"ok": len(errors) == 0, "trashed": trashed, "errors": errors}
 
 
+_LAST_MERGE_SNAPSHOT: Optional[dict[str, Any]] = None
+
+
+class PairActionItem(BaseModel):
+    person_a: int
+    person_b: int
+
+
+class BulkPairActionIn(BaseModel):
+    action: str  # "merge" | "reject"
+    pairs: List[PairActionItem]
+
+
+def _capture_merge_snapshot(conn: sqlite3.Connection, person_ids: list[int], model_ver: int) -> dict[str, Any]:
+    pids = sorted({int(x) for x in person_ids})
+    if not pids:
+        return {"persons": [], "faces": [], "pairs": []}
+    ph = ",".join("?" for _ in pids)
+    persons = [
+        dict(r)
+        for r in conn.execute(
+            f"SELECT person_id, name, is_hidden, is_pinned, cover_face_id, created_at_ms FROM persons WHERE person_id IN ({ph})",
+            pids,
+        ).fetchall()
+    ]
+    faces = [
+        (int(r["face_id"]), int(r["person_id"]), int(r["assignment_source"]))
+        for r in conn.execute(
+            f"SELECT face_id, person_id, assignment_source FROM faces WHERE model_version = ? AND person_id IN ({ph})",
+            [model_ver, *pids],
+        ).fetchall()
+    ]
+    return {"persons": persons, "faces": faces, "pairs": []}
+
+
 @app.post("/api/people/merge")
 def api_merge_people(payload: MergeIn):
+    global _LAST_MERGE_SNAPSHOT
     if scanner.status()["running"]:
         raise HTTPException(status_code=409, detail="Pause the active scan before merging people.")
     with DB_WRITE_LOCK:
         conn = connect()
         try:
             s = get_settings(conn)
-            return merge_persons(
-                conn, payload.source_ids, payload.target_id, s["strictness"], active_model_version(s["recognizer_profile"])
-            )
+            mv = active_model_version(s["recognizer_profile"])
+            snap = _capture_merge_snapshot(conn, [*payload.source_ids, payload.target_id], mv)
+            snap["pairs"] = [(min(int(sid), int(payload.target_id)), max(int(sid), int(payload.target_id))) for sid in payload.source_ids if int(sid) != int(payload.target_id)]
+            res = merge_persons(conn, payload.source_ids, payload.target_id, s["strictness"], mv)
+            _LAST_MERGE_SNAPSHOT = snap
+            invalidate_vector_lab_cache()
+            res["undo_available"] = True
+            return res
+        finally:
+            conn.close()
+
+
+@app.post("/api/people/bulk-pair-action")
+def api_bulk_pair_action(payload: BulkPairActionIn):
+    global _LAST_MERGE_SNAPSHOT
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before editing people.")
+    if payload.action not in ("merge", "reject"):
+        raise HTTPException(status_code=400, detail="action must be 'merge' or 'reject'")
+    if not payload.pairs:
+        return {"ok": True, "processed": 0, "undo_available": _LAST_MERGE_SNAPSHOT is not None}
+
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            s = get_settings(conn)
+            mv = active_model_version(s["recognizer_profile"])
+            if payload.action == "reject":
+                cnt = 0
+                for item in payload.pairs:
+                    reject_cluster_pair(conn, int(item.person_a), int(item.person_b))
+                    cnt += 1
+                invalidate_vector_lab_cache()
+                return {"ok": True, "processed": cnt, "undo_available": _LAST_MERGE_SNAPSHOT is not None}
+
+            # Bulk merge safely with transitive Union-Find so overlapping pairs never fail
+            involved = sorted({int(x) for item in payload.pairs for x in (item.person_a, item.person_b)})
+            snap = _capture_merge_snapshot(conn, involved, mv)
+            snap["pairs"] = [(min(int(it.person_a), int(it.person_b)), max(int(it.person_a), int(it.person_b))) for it in payload.pairs if int(it.person_a) != int(it.person_b)]
+
+            parent = {pid: pid for pid in involved}
+            def find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            for item in payload.pairs:
+                ra, rb = find(int(item.person_a)), find(int(item.person_b))
+                if ra != rb:
+                    parent[rb] = ra  # keep person_a root (larger/named target from Duplicate People)
+
+            groups: dict[int, list[int]] = {}
+            for pid in involved:
+                groups.setdefault(find(pid), []).append(pid)
+
+            merged_pairs = 0
+            for root_id, members in groups.items():
+                sources = [m for m in members if m != root_id]
+                if not sources:
+                    continue
+                merge_persons(conn, sources, root_id, s["strictness"], mv)
+                merged_pairs += len(sources)
+            _LAST_MERGE_SNAPSHOT = snap
+            invalidate_vector_lab_cache()
+            return {"ok": True, "processed": merged_pairs, "undo_available": True}
+        finally:
+            conn.close()
+
+
+@app.post("/api/people/undo-merge")
+def api_undo_merge():
+    global _LAST_MERGE_SNAPSHOT
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before undoing a merge.")
+    with DB_WRITE_LOCK:
+        snap = _LAST_MERGE_SNAPSHOT
+        if not snap or not snap.get("persons"):
+            raise HTTPException(status_code=404, detail="No recent merge to undo.")
+        conn = connect()
+        try:
+            for p in snap["persons"]:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO persons (person_id, name, is_hidden, is_pinned, cover_face_id, created_at_ms)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (p["person_id"], p["name"], p["is_hidden"], p["is_pinned"], p["cover_face_id"], p["created_at_ms"]),
+                )
+            if snap["faces"]:
+                conn.executemany(
+                    "UPDATE faces SET person_id = ?, assignment_source = ? WHERE face_id = ?",
+                    [(pid, src, fid) for (fid, pid, src) in snap["faces"]],
+                )
+            for a, b in snap.get("pairs", []):
+                conn.execute("INSERT OR IGNORE INTO cluster_rejections (person_a, person_b) VALUES (?, ?)", (a, b))
+            conn.commit()
+            _LAST_MERGE_SNAPSHOT = None
+            invalidate_vector_lab_cache()
+            return {"ok": True, "restored_persons": len(snap["persons"]), "restored_faces": len(snap["faces"])}
         finally:
             conn.close()
 

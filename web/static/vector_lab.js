@@ -5,6 +5,8 @@
     galaxySub: "people", // "people" | "person"
     dupMinPhotos: 10,
     dupMinSim: 0.70,
+    selectedDupKeys: new Set(),
+    lastMergeUndoable: false,
     minPhotos: 10,
     maxPeople: 55, // clean default — no hairball!
     colorBy: "purity",
@@ -544,25 +546,41 @@
     }
     if (!isCurrentSeq()) return;
 
-    // ─── MODE 1: DUPLICATE PEOPLE (DEFAULT — DEAD SIMPLE!) ───
+    // ─── MODE 1: DUPLICATE PEOPLE (DEFAULT — DEAD SIMPLE + MULTI-SELECT BULK!) ───
     if (vlState.mode === "duplicates") {
       const dd = vlState.dupData;
+      const keyOf = p => `${p.person_a}:${p.person_b}`;
+      const liveKeys = new Set(dd.pairs.map(keyOf));
+      for (const k of [...vlState.selectedDupKeys]) {
+        if (!liveKeys.has(k)) vlState.selectedDupKeys.delete(k);
+      }
+      const selCount = vlState.selectedDupKeys.size;
       const collageCount = dd.pairs.filter(p => p.reason === "collage_likely").length;
       root.innerHTML = `
         ${topTabs}
         <div class="vl-verdict">
           <strong>${dd.total_above_min} duplicate cluster pair(s)</strong> look ≥ <strong>${Math.round(vlState.dupMinSim * 100)}% similar</strong>.
-          ${collageCount ? ` <strong>${collageCount}</strong> of them were kept apart mainly because of <strong>B612 / collage photos</strong> (same person appearing 2+ times in one image).` : ""}
-          Click <strong>Merge Both</strong> if they are the same person, or <strong>Different</strong> to keep them permanently apart.
+          ${collageCount ? ` <strong>${collageCount}</strong> of them were kept apart mainly because of <strong>B612 / PicsArt / collage photos</strong>.` : ""}
+          Tick multiple cards to <strong>Merge Selected</strong> or <strong>Mark Different</strong> in one click.
         </div>
-        <div class="chip-row" style="margin-bottom:12px">
+        <div class="chip-row" style="margin-bottom:10px">
           ${[[0.90, "90%+ Almost Identical"], [0.70, "70%+ Very Likely"], [0.55, "55%+ All Matches"]].map(([v, lbl]) => `<button class="chip ${Math.abs(vlState.dupMinSim - v) < 0.01 ? "active" : ""}" data-dup-sim="${v}">${lbl}</button>`).join("")}
           <label class="vl-ctl">Min photos <select id="vlDupMinPhotos">${[2, 5, 10, 20, 50].map(v => `<option value="${v}" ${vlState.dupMinPhotos === v ? "selected" : ""}>${v}+</option>`).join("")}</select></label>
+          ${vlState.lastMergeUndoable ? `<button class="btn btn-sm" id="vlUndoMergeBtn">↩ Undo Last Merge</button>` : ""}
           <span class="person-count" style="margin-left:auto">${dd.compute_ms} ms</span>
         </div>
         ${dd.pairs.length ? `
+          <div class="vl-bulk-bar">
+            <button class="btn btn-sm" id="vlDupSelAllBtn">${selCount === dd.pairs.length ? "Unselect All" : `Select All (${dd.pairs.length})`}</button>
+            <span class="person-count" id="vlDupSelCount" style="font-weight:600;color:${selCount ? "var(--text)" : "var(--muted)"}">${selCount} selected</span>
+            <button class="btn btn-primary btn-sm" id="vlDupBulkMergeBtn" ${selCount ? "" : "disabled"}>✓ Merge Selected</button>
+            <button class="btn btn-danger btn-sm" id="vlDupBulkDiffBtn" ${selCount ? "" : "disabled"}>✕ Not Same (Block)</button>
+            ${selCount ? `<button class="btn btn-sm" id="vlDupClearSelBtn">Clear</button>` : ""}
+          </div>
           <div class="vl-dup-list">
             ${dd.pairs.map((p, idx) => {
+              const pk = keyOf(p);
+              const isSel = vlState.selectedDupKeys.has(pk);
               const reasonCls = p.reason === "collage_likely" ? "collage" : p.reason === "same_photo_blocked" ? "clash" : "clean";
               const reasonTxt = p.reason === "collage_likely"
                 ? `⚠ Blocked by ${p.clash_count} collage/B612 clash${p.clash_count === 1 ? "" : "es"}`
@@ -570,7 +588,10 @@
                   ? `⚠ Blocked by ${p.clash_count} same-photo clash${p.clash_count === 1 ? "" : "es"}`
                   : "✓ Zero photo clashes";
               return `
-                <div class="vl-dup-card">
+                <div class="vl-dup-card ${isSel ? "selected" : ""}" data-dup-card="${idx}">
+                  <label class="vl-dup-check-wrap" title="Select pair">
+                    <input type="checkbox" class="vl-dup-check" data-dup-chk="${esc(pk)}" ${isSel ? "checked" : ""} />
+                  </label>
                   <div class="vl-dup-top">
                     <div class="vl-dup-person" data-dup-open="${p.person_a}" title="Open ${esc(p.name_a)}">
                       <img loading="lazy" src="/face/${p.cover_a}" alt="face"/>
@@ -602,21 +623,90 @@
         ` : `<div class="empty-card"><h3>No duplicate pairs above ${Math.round(vlState.dupMinSim * 100)}%</h3><p>Try lowering the match filter to 55%+.</p></div>`}
       `;
       bindModeTabs(root);
-      root.querySelectorAll("[data-dup-sim]").forEach(btn => btn.onclick = () => { vlState.dupMinSim = +btn.dataset.dupSim; vlState.renderApp(); });
+      const doUndoMerge = () => vlState.safeAction(async () => {
+        const res = await vlState.api("/api/people/undo-merge", { method: "POST" });
+        vlState.lastMergeUndoable = false;
+        vlState.showSnackbar(`Undid merge! Restored ${res.restored_persons} people & ${res.restored_faces} faces (blocked re-merge).`);
+        await vlState.refreshOverview();
+        vlState.renderApp();
+      });
+      if (document.getElementById("vlUndoMergeBtn")) document.getElementById("vlUndoMergeBtn").onclick = doUndoMerge;
+      root.querySelectorAll("[data-dup-sim]").forEach(btn => btn.onclick = () => { vlState.dupMinSim = +btn.dataset.dupSim; vlState.selectedDupKeys.clear(); vlState.renderApp(); });
       const dmp = document.getElementById("vlDupMinPhotos");
-      if (dmp) dmp.onchange = e => { vlState.dupMinPhotos = +e.target.value; vlState.renderApp(); };
+      if (dmp) dmp.onchange = e => { vlState.dupMinPhotos = +e.target.value; vlState.selectedDupKeys.clear(); vlState.renderApp(); };
+      const updateBulkBar = () => {
+        const n = vlState.selectedDupKeys.size;
+        const cntEl = document.getElementById("vlDupSelCount");
+        if (cntEl) { cntEl.textContent = `${n} selected`; cntEl.style.color = n ? "var(--text)" : "var(--muted)"; }
+        const bm = document.getElementById("vlDupBulkMergeBtn");
+        const bd = document.getElementById("vlDupBulkDiffBtn");
+        const sa = document.getElementById("vlDupSelAllBtn");
+        if (bm) bm.disabled = n === 0;
+        if (bd) bd.disabled = n === 0;
+        if (sa) sa.textContent = n === dd.pairs.length ? "Unselect All" : `Select All (${dd.pairs.length})`;
+      };
+      root.querySelectorAll("[data-dup-chk]").forEach(chk => {
+        chk.onchange = () => {
+          const k = chk.dataset.dupChk;
+          if (chk.checked) vlState.selectedDupKeys.add(k);
+          else vlState.selectedDupKeys.delete(k);
+          chk.closest(".vl-dup-card")?.classList.toggle("selected", chk.checked);
+          updateBulkBar();
+        };
+      });
+      if (document.getElementById("vlDupSelAllBtn")) document.getElementById("vlDupSelAllBtn").onclick = () => {
+        if (vlState.selectedDupKeys.size === dd.pairs.length) vlState.selectedDupKeys.clear();
+        else dd.pairs.forEach(p => vlState.selectedDupKeys.add(keyOf(p)));
+        root.querySelectorAll("[data-dup-chk]").forEach(chk => {
+          const on = vlState.selectedDupKeys.has(chk.dataset.dupChk);
+          chk.checked = on;
+          chk.closest(".vl-dup-card")?.classList.toggle("selected", on);
+        });
+        updateBulkBar();
+      };
+      if (document.getElementById("vlDupClearSelBtn")) document.getElementById("vlDupClearSelBtn").onclick = () => {
+        vlState.selectedDupKeys.clear();
+        vlState.renderApp();
+      };
+      const runBulk = action => vlState.safeAction(async () => {
+        const chosen = dd.pairs.filter(p => vlState.selectedDupKeys.has(keyOf(p))).map(p => ({ person_a: p.person_a, person_b: p.person_b }));
+        if (!chosen.length) return;
+        const msg = action === "merge"
+          ? `Merge ${chosen.length} selected pair(s)?`
+          : `Mark ${chosen.length} selected pair(s) as DIFFERENT (permanently blocked)?`;
+        if (!confirm(msg)) return;
+        const res = await vlState.api("/api/people/bulk-pair-action", {
+          method: "POST",
+          body: JSON.stringify({ action, pairs: chosen }),
+        });
+        vlState.selectedDupKeys.clear();
+        if (action === "merge") {
+          vlState.lastMergeUndoable = !!res.undo_available;
+          vlState.showSnackbar(`Merged ${res.processed} pair(s)!`, doUndoMerge);
+        } else {
+          vlState.showSnackbar(`Marked ${res.processed} pair(s) as different`);
+        }
+        await vlState.refreshOverview();
+        vlState.renderApp();
+      });
+      if (document.getElementById("vlDupBulkMergeBtn")) document.getElementById("vlDupBulkMergeBtn").onclick = () => runBulk("merge");
+      if (document.getElementById("vlDupBulkDiffBtn")) document.getElementById("vlDupBulkDiffBtn").onclick = () => runBulk("reject");
+
       root.querySelectorAll("[data-dup-open]").forEach(el => el.onclick = () => vlState.openPerson(+el.dataset.dupOpen));
       root.querySelectorAll("[data-clash-mid]").forEach(btn => btn.onclick = () => vlState.openMediaById({ media_id: +btn.dataset.clashMid, file_name: btn.dataset.clashFn, is_video: 0, date_taken_ms: 0 }));
       root.querySelectorAll("[data-dup-merge]").forEach(btn => btn.onclick = () => vlState.safeAction(async () => {
         const p = dd.pairs[+btn.dataset.dupMerge];
-        await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [p.person_b], target_id: p.person_a }) });
-        vlState.showSnackbar(`Merged into "${p.name_a}"!`);
+        const res = await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [p.person_b], target_id: p.person_a }) });
+        vlState.lastMergeUndoable = !!res.undo_available;
+        vlState.selectedDupKeys.delete(keyOf(p));
+        vlState.showSnackbar(`Merged into "${p.name_a}"!`, doUndoMerge);
         await vlState.refreshOverview();
         vlState.renderApp();
       }));
       root.querySelectorAll("[data-dup-diff]").forEach(btn => btn.onclick = () => vlState.safeAction(async () => {
         const p = dd.pairs[+btn.dataset.dupDiff];
         await vlState.api("/api/people/pair-reject", { method: "POST", body: JSON.stringify({ person_a: p.person_a, person_b: p.person_b }) });
+        vlState.selectedDupKeys.delete(keyOf(p));
         vlState.showSnackbar("Marked as different people");
         await vlState.refreshOverview();
         vlState.renderApp();

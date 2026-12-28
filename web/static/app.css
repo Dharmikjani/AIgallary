@@ -443,8 +443,12 @@
     .vl-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
     .vl-verdict { background: var(--surface); border: 1px solid rgba(35,132,255,0.35); border-radius: 14px; padding: 12px 16px; margin-bottom: 12px; font-size: 13.5px; line-height: 1.5; }
     .vl-dup-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 12px; }
-    .vl-dup-card { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 10px; transition: border-color 0.15s ease; }
+    .vl-dup-card { background: var(--surface); border: 1.5px solid var(--border); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 10px; transition: border-color 0.15s ease, background 0.15s ease; position: relative; }
     .vl-dup-card:hover { border-color: rgba(35,132,255,0.45); }
+    .vl-dup-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+    .vl-dup-check-wrap { position: absolute; top: 10px; left: 10px; display: inline-flex; align-items: center; cursor: pointer; z-index: 2; }
+    .vl-dup-check { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
+    .vl-bulk-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 9px 12px; margin-bottom: 12px; }
     .vl-dup-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .vl-dup-person { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; width: 112px; cursor: pointer; }
     .vl-dup-person img { width: 76px; height: 76px; border-radius: 50%; object-fit: cover; border: 2.5px solid var(--border); }
