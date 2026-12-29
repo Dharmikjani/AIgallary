@@ -266,6 +266,7 @@ fun PersonDetailScreen(
 
     if (showSplitDialog) {
         RenamePersonDialog(
+            title = "Split to New Person",
             initialName = "",
             onDismiss = { showSplitDialog = false },
             onConfirm = { newName ->

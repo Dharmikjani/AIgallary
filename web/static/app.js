@@ -28,11 +28,11 @@ const state = {
       isPoppingHistory: false,
       searchDebounce: null,
       renderSeq: 0,
+      viewerSeq: 0,
       peopleSort: "photos",
       showHiddenPeople: false,
       personSelectMode: false,
       selectedPersonFaces: new Set(),
-      selectedPersonMedia: new Set(),
       viewerZoom: 1,
       viewerPanX: 0,
       viewerPanY: 0,
@@ -80,16 +80,23 @@ const state = {
 
       const meta = $("scanMeta");
       if (meta) {
+        const batchProg = scan.total > 0 ? `${scan.processed}/${scan.total}` : `${prog.scanned}/${prog.total}`;
+        const foundTxt = scan.faces_found > 0 ? ` • +${scan.faces_found} faces` : "";
+        const bulkNote = scan.total > 200 ? " • clustering at end" : "";
         const base = scan.running
-          ? `${scan.message} (${prog.scanned}/${prog.total}) • ${scan.photos_per_sec.toFixed(1)}/s${scan.eta_text ? " • " + scan.eta_text : ""}`
+          ? `${scan.message} (${batchProg}${foundTxt}) • ${scan.photos_per_sec.toFixed(1)}/s${scan.eta_text ? " • " + scan.eta_text : ""}${bulkNote} • overall ${prog.scanned}/${prog.total}`
           : prog.pending > 0
             ? `Indexed ${prog.scanned} of ${prog.total} • ${prog.faces} faces • ${prog.pending} pending`
             : `All ${prog.total} items checked • ${prog.faces} faces`;
         meta.innerHTML = `${esc(base)}${scan.last_error ? `<div class="scan-err">⚠ ${esc(scan.last_error)}</div>` : ""}`;
       }
       const fill = document.querySelector(".progress-fill");
-      if (fill && prog.total > 0) {
-        fill.style.width = `${Math.round((prog.scanned / prog.total) * 100)}%`;
+      if (fill) {
+        if (scan.running && scan.total > 0) {
+          fill.style.width = `${Math.min(100, Math.round((scan.processed / scan.total) * 100))}%`;
+        } else if (prog.total > 0) {
+          fill.style.width = `${Math.round((prog.scanned / prog.total) * 100)}%`;
+        }
       }
       const cardBtn = $("cardScanBtn");
       if (cardBtn) {
@@ -376,7 +383,7 @@ const state = {
                   </div>
                 `).join("")}
               </div>
-            `).join("")}
+            `).join("") || `<div class="empty-card"><p>No items match this filter or search query.</p></div>`}
             ${state.mediaHasMore ? `
               <div id="loadMoreWrap" style="display:flex;justify-content:center;padding:24px 0">
                 <button class="btn" id="loadMoreBtn">Load more (${state.mediaTotal - state.mediaItems.length} remaining)</button>
@@ -523,7 +530,17 @@ const state = {
 
       else if (state.tab === "people") {
         if (state.activePersonId) {
-          const data = await api(`/api/people/${state.activePersonId}`);
+          let data;
+          try {
+            data = await api(`/api/people/${state.activePersonId}`);
+          } catch (err) {
+            if (mySeq !== state.renderSeq) return;
+            state.activePersonId = null;
+            showSnackbar("Person is no longer available (returned to People).");
+            render();
+            return;
+          }
+          if (mySeq !== state.renderSeq) return;
           const p = data.person;
           const items = data.media;
           const selCount = state.selectedPersonFaces.size;
@@ -570,7 +587,6 @@ const state = {
             state.activePersonId = null;
             state.personSelectMode = false;
             state.selectedPersonFaces.clear();
-            state.selectedPersonMedia.clear();
             pushNavState();
             render();
           };
@@ -578,7 +594,6 @@ const state = {
             state.personSelectMode = !state.personSelectMode;
             if (!state.personSelectMode) {
               state.selectedPersonFaces.clear();
-              state.selectedPersonMedia.clear();
             }
             render(true);
           };
@@ -683,9 +698,14 @@ const state = {
         if (mySeq !== state.renderSeq) return;
         state.lastPeopleList = people;
         for (const p of people) state.selectedPersonCache.set(p.person_id, p);
-        const pct = prog.total > 0 ? Math.round((prog.scanned / prog.total) * 100) : 0;
+        const pct = scan.running && scan.total > 0
+          ? Math.min(100, Math.round((scan.processed / scan.total) * 100))
+          : (prog.total > 0 ? Math.round((prog.scanned / prog.total) * 100) : 0);
+        const batchProg = scan.total > 0 ? `${scan.processed}/${scan.total}` : `${prog.scanned}/${prog.total}`;
+        const foundTxt = scan.faces_found > 0 ? ` • +${scan.faces_found} faces` : "";
+        const bulkNote = scan.total > 200 ? " • clustering at end" : "";
         const statusLine = scan.running
-          ? `${scan.message} (${prog.scanned}/${prog.total}) • ${scan.photos_per_sec.toFixed(1)}/s${scan.eta_text ? " • " + scan.eta_text : ""}`
+          ? `${scan.message} (${batchProg}${foundTxt}) • ${scan.photos_per_sec.toFixed(1)}/s${scan.eta_text ? " • " + scan.eta_text : ""}${bulkNote} • overall ${prog.scanned}/${prog.total}`
           : prog.pending > 0
             ? `Indexed ${prog.scanned} of ${prog.total} • ${prog.faces} faces • ${prog.pending} pending`
             : `All ${prog.total} items checked • ${prog.faces} faces`;
@@ -1062,7 +1082,7 @@ const state = {
     $("pickFlipTta").onclick = () => { scanPickerState.flip_tta = !scanPickerState.flip_tta; renderScanPicker(); };
     $("pickIncludeVideos").onclick = () => { scanPickerState.include_videos = !scanPickerState.include_videos; renderScanPicker(); };
     $("cancelScanPickerBtn").onclick = () => $("scanPickerDialog").classList.remove("open");
-    $("confirmScanPickerBtn").onclick = async () => {
+    $("confirmScanPickerBtn").onclick = () => safeAction(async () => {
       $("scanPickerDialog").classList.remove("open");
       const res = await api("/api/scan/start", { method: "POST", body: JSON.stringify(scanPickerState) });
       await refreshOverview();
@@ -1075,8 +1095,13 @@ const state = {
       }
       state.tab = "people";
       render();
-      setTimeout(async () => { await refreshOverview(); render(true); }, 600);
-    };
+      setTimeout(async () => {
+        try {
+          await refreshOverview();
+          if (state.tab === "people" && !state.activePersonId) updateLiveScanUI();
+        } catch {}
+      }, 600);
+    });
 
     function applyViewerTransform() {
       const inner = $("viewerInner");
@@ -1100,11 +1125,27 @@ const state = {
       pushNavState();
     }
 
+    function closeViewer() {
+      const v = $("viewerVideo");
+      if (v) {
+        try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
+      }
+      $("viewerModal").classList.remove("open");
+    }
+
     async function renderViewer() {
       const m = state.viewerList[state.viewerIdx];
       if (!m) return;
+      const myViewerSeq = ++state.viewerSeq;
       resetViewerTransform();
-      state.viewerFaces = await api(`/api/media/${m.media_id}/faces`);
+      let loadedFaces = [];
+      try {
+        loadedFaces = await api(`/api/media/${m.media_id}/faces`);
+      } catch (err) {
+        showSnackbar(`Could not load face boxes: ${err.message}`);
+      }
+      if (myViewerSeq !== state.viewerSeq) return;
+      state.viewerFaces = loadedFaces;
       $("viewerTitle").textContent = m.file_name;
       $("viewerSub").textContent = `${state.viewerIdx + 1} / ${state.viewerList.length} • ${m.date_label}`;
       $("viewerFavBtn").textContent = m.is_favorite ? "♥ Favorited" : "♡ Favorite";
@@ -1166,7 +1207,6 @@ const state = {
       state.selectedPersons.clear();
       state.personSelectMode = false;
       state.selectedPersonFaces.clear();
-      state.selectedPersonMedia.clear();
       pushNavState();
       render();
     });
@@ -1185,7 +1225,7 @@ const state = {
       await refreshOverview();
     };
     $("closeViewerBtn").onclick = () => {
-      $("viewerModal").classList.remove("open");
+      closeViewer();
       pushNavState();
     };
     $("toggleFacesBtn").onclick = () => { state.showFaceBoxes = !state.showFaceBoxes; renderViewer(); };
@@ -1265,7 +1305,7 @@ const state = {
         if (snap.viewerOpen) {
           $("viewerModal").classList.add("open");
         } else {
-          $("viewerModal").classList.remove("open");
+          closeViewer();
         }
         state.tab = snap.tab || "pictures";
         state.activePersonId = snap.activePersonId ?? null;
@@ -1290,11 +1330,10 @@ const state = {
     $("faOpenPersonBtn").onclick = () => {
       const f = state.activeFaceAction; $("faceActionDialog").classList.remove("open");
       if (!f || !f.person_id) return;
-      $("viewerModal").classList.remove("open");
+      closeViewer();
       saveScrollPosition();
       state.personSelectMode = false;
       state.selectedPersonFaces.clear();
-      state.selectedPersonMedia.clear();
       state.activePersonId = f.person_id;
       state.tab = "people";
       pushNavState();
@@ -1511,7 +1550,7 @@ const state = {
 
     window.addEventListener("keydown", e => {
       const tag = (document.activeElement && document.activeElement.tagName) || "";
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const openDialogs = [...document.querySelectorAll(".dialog-backdrop.open")];
       if (e.key === "Escape" && openDialogs.length) {
         openDialogs[openDialogs.length - 1].classList.remove("open");
@@ -1519,7 +1558,7 @@ const state = {
       }
       if (openDialogs.length) return;
       if (!$("viewerModal").classList.contains("open")) return;
-      if (e.key === "Escape") { $("viewerModal").classList.remove("open"); pushNavState(); }
+      if (e.key === "Escape") { closeViewer(); pushNavState(); }
       if (e.key === "ArrowLeft" && state.viewerIdx > 0) { state.viewerIdx--; renderViewer(); }
       if (e.key === "ArrowRight" && state.viewerIdx < state.viewerList.length - 1) { state.viewerIdx++; renderViewer(); }
       if (e.key.toLowerCase() === "f") $("viewerFavBtn").click();
@@ -1606,4 +1645,7 @@ const state = {
     document.addEventListener("fullscreenchange", syncFullscreenUI);
 
     history.replaceState({ tab: state.tab, activePersonId: null, activeAlbum: null, filterFav: false, filterVid: false, filterNoFaces: false, filterPersonIds: [], viewerOpen: false }, "");
-    refreshOverview().then(render);
+    refreshOverview().then(render).catch(err => {
+      const root = $("viewRoot");
+      if (root) showTabError(root, "Could not reach local server", err?.message || String(err));
+    });

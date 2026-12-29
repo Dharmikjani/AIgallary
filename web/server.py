@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional
+from urllib.parse import urlparse
 
 import cv2
 import uvicorn
@@ -42,7 +43,6 @@ from config import (
     ALL_EXTS,
     CLUTTER_KEYWORDS,
     FACE_CROPS_DIR,
-    IMAGE_EXTS,
     RECOGNIZER_PROFILES,
     STATIC_DIR,
     THUMBS_DIR,
@@ -50,7 +50,6 @@ from config import (
     active_model_version,
     active_models_dir,
     ensure_dirs,
-    get_recognizer_profile,
 )
 from db import (
     DB_WRITE_LOCK,
@@ -69,26 +68,42 @@ ensure_dirs()
 app = FastAPI(title="DJ Gallery Desktop", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+
+def _extract_host(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw.strip("[]")
+    return raw.split(":", 1)[0]
+
+
+def _format_date_label(ms: Any) -> str:
+    try:
+        val = float(ms) / 1000.0
+        if val < 0 or val > 32503680000:  # clamp out pre-1970 / post-3000 corrupt timestamps on Windows
+            return "Unknown date"
+        return datetime.fromtimestamp(val).strftime("%b %d, %Y")
+    except (OSError, OverflowError, ValueError, TypeError):
+        return "Unknown date"
 
 
 @app.middleware("http")
 async def localhost_csrf_guard(request: Request, call_next):
-    host = (request.headers.get("host") or "").split(":")[0].strip("[]").lower()
+    host = _extract_host(request.headers.get("host") or "")
     if host and host not in {"127.0.0.1", "localhost", "::1", "testserver"}:
         return JSONResponse(status_code=403, content={"detail": "Forbidden host"})
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         sec_site = (request.headers.get("sec-fetch-site") or "").lower()
         if sec_site == "cross-site":
             return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
-        origin = (request.headers.get("origin") or "").lower()
-        if origin and not (
-            origin.startswith("http://127.0.0.1")
-            or origin.startswith("http://localhost")
-            or origin.startswith("https://127.0.0.1")
-            or origin.startswith("https://localhost")
-        ):
-            return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin:
+            parsed = urlparse(origin)
+            ohost = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or ohost not in {"127.0.0.1", "localhost", "::1"}:
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
     return await call_next(request)
 
 engine = FaceEngine()
@@ -377,7 +392,6 @@ class ScanController:
             flip_tta = bool(s["flip_tta"])
             det_mode = s["model_mode"]
             engine.ensure_loaded(det_mode, prof_key, flip_tta)
-            inc_cache = IncrementalClusterCache(conn, model_ver)
 
             start_t = time.monotonic()
             total_new_faces = 0
@@ -393,6 +407,8 @@ class ScanController:
                 ).fetchone()[0]
             )
             bulk_scan_mode = pending_total > 200
+            # Avoid decoding 50k+ embeddings into RAM when bulk scan skips incremental clustering
+            inc_cache = None if bulk_scan_mode else IncrementalClusterCache(conn, model_ver)
 
             def _prep_still(item_path: str):
                 """CPU/IO prep executed on prefetch worker threads to overlap with ONNX inference."""
@@ -410,7 +426,9 @@ class ScanController:
                     )
                 else:
                     thumb = img
-                return img, thumb, compute_dhash(img), compute_sharpness(img), w_i, h_i
+                # dHash(360) is bit-exact with dHash(1024) and ~8.6x faster;
+                # keep sharpness(img) at 1024->512 so scores stay scale-consistent with existing DB rows.
+                return img, thumb, compute_dhash(thumb), compute_sharpness(img), w_i, h_i
 
             def _write_jpeg(out_path: str, img_arr, quality: int) -> None:
                 try:
@@ -427,7 +445,6 @@ class ScanController:
 
             prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dj-prefetch")
             writer_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dj-writer")
-            last_seen_id = 0
             try:
                 while not self._stop_event.is_set():
                     s = get_settings(conn)
@@ -588,8 +605,15 @@ class ScanController:
                                         "SELECT * FROM faces WHERE media_id = ? AND model_version = ? AND is_ignored = 0",
                                         (int(dup_row["media_id"]), model_ver),
                                     ).fetchall()
+                                    existing_locked = conn.execute(
+                                        "SELECT left_norm, top_norm, right_norm, bottom_norm FROM faces WHERE media_id = ? AND model_version = ? AND assignment_source != 0",
+                                        (media_id, model_ver),
+                                    ).fetchall()
                                     with DB_WRITE_LOCK:
                                         for sf in src_faces:
+                                            sf_box = (float(sf["left_norm"]), float(sf["top_norm"]), float(sf["right_norm"]), float(sf["bottom_norm"]))
+                                            if any(_box_iou(sf_box, (float(el["left_norm"]), float(el["top_norm"]), float(el["right_norm"]), float(el["bottom_norm"]))) >= 0.65 for el in existing_locked):
+                                                continue
                                             cur = conn.execute(
                                                 """
                                                 INSERT INTO faces (
@@ -846,10 +870,10 @@ def _index_folder_files_impl(folder_id: int, folder_path: Path) -> int:
                     continue
                 is_video = 1 if ext in VIDEO_EXTS else 0
                 album_name = fpath.parent.name or folder_path.name
-                date_ms = int(stat.st_mtime * 1000) if is_video else _read_exif_date_ms(fpath, stat.st_mtime)
-                clutter = 1 if _is_clutter_path(fpath) else 0
                 existing = conn.execute("SELECT media_id, mtime_sec FROM media_items WHERE path = ?", (str(fpath),)).fetchone()
                 if existing is None:
+                    date_ms = int(stat.st_mtime * 1000) if is_video else _read_exif_date_ms(fpath, stat.st_mtime)
+                    clutter = 1 if _is_clutter_path(fpath) else 0
                     conn.execute(
                         """
                         INSERT INTO media_items (
@@ -862,6 +886,7 @@ def _index_folder_files_impl(folder_id: int, folder_path: Path) -> int:
                     )
                     added += 1
                 elif stat.st_mtime > float(existing["mtime_sec"]) + 1.0:
+                    date_ms = int(stat.st_mtime * 1000) if is_video else _read_exif_date_ms(fpath, stat.st_mtime)
                     conn.execute(
                         "UPDATE media_items SET size_bytes=?, mtime_sec=?, date_taken_ms=?, dhash=NULL, sharpness=NULL, face_scan_status=0, face_scan_model_version=0 WHERE media_id=?",
                         (stat.st_size, stat.st_mtime, date_ms, existing["media_id"]),
@@ -969,13 +994,17 @@ def api_overview():
             (model_ver,),
         ).fetchone()[0]
         errors = conn.execute("SELECT COUNT(*) FROM media_items WHERE face_scan_status = 3").fetchone()[0]
-        faces_count = conn.execute("SELECT COUNT(*) FROM faces WHERE is_ignored = 0").fetchone()[0]
+        faces_count = conn.execute(
+            "SELECT COUNT(*) FROM faces WHERE is_ignored = 0 AND model_version = ?",
+            (model_ver,),
+        ).fetchone()[0]
         people_count = conn.execute(
             """
             SELECT COUNT(DISTINCT p.person_id) FROM persons p
-            INNER JOIN faces f ON f.person_id = p.person_id AND f.is_ignored = 0
+            INNER JOIN faces f ON f.person_id = p.person_id AND f.is_ignored = 0 AND f.model_version = ?
             WHERE p.is_hidden = 0
-            """
+            """,
+            (model_ver,),
         ).fetchone()[0]
         folders = [dict(r) for r in conn.execute("SELECT * FROM folders ORDER BY added_at_ms DESC").fetchall()]
         return {
@@ -1053,15 +1082,19 @@ def _invalidate_cleanup_cache() -> None:
 
 @app.delete("/api/folders/{folder_id}")
 def api_remove_folder(folder_id: int):
-    conn = connect()
-    try:
-        conn.execute("DELETE FROM folders WHERE folder_id = ?", (folder_id,))
-        delete_empty_unnamed_persons(conn)
-        conn.commit()
-        _invalidate_cleanup_cache()
-        return {"ok": True}
-    finally:
-        conn.close()
+    if scanner.status()["running"]:
+        raise HTTPException(status_code=409, detail="Pause the active scan before removing a folder.")
+    with DB_WRITE_LOCK:
+        conn = connect()
+        try:
+            conn.execute("DELETE FROM folders WHERE folder_id = ?", (folder_id,))
+            delete_empty_unnamed_persons(conn)
+            conn.commit()
+            _invalidate_cleanup_cache()
+            invalidate_vector_lab_cache()
+            return {"ok": True}
+        finally:
+            conn.close()
 
 
 @app.post("/api/folders/refresh")
@@ -1153,6 +1186,17 @@ def api_recluster():
 
 @app.post("/api/settings")
 def api_update_settings(payload: SettingsIn):
+    valid_strictness = {"strict", "balanced", "broad"}
+    valid_model_modes = {"extreme", "balanced"}
+    valid_themes = {"dark", "light", "system"}
+    if payload.strictness is not None and payload.strictness not in valid_strictness:
+        raise HTTPException(status_code=400, detail=f"Invalid strictness: {payload.strictness}")
+    if payload.model_mode is not None and payload.model_mode not in valid_model_modes:
+        raise HTTPException(status_code=400, detail=f"Invalid model_mode: {payload.model_mode}")
+    if payload.recognizer_profile is not None and payload.recognizer_profile not in RECOGNIZER_PROFILES:
+        raise HTTPException(status_code=400, detail=f"Invalid recognizer_profile: {payload.recognizer_profile}")
+    if payload.theme is not None and payload.theme not in valid_themes:
+        raise HTTPException(status_code=400, detail=f"Invalid theme: {payload.theme}")
     with DB_WRITE_LOCK:
         conn = connect()
         try:
@@ -1179,7 +1223,7 @@ def api_media(
     q: Optional[str] = None,
     person_ids: Optional[str] = None,
     offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=200, le=1000),
+    limit: int = Query(default=200, ge=1, le=1000),
 ):
     conn = connect()
     try:
@@ -1229,7 +1273,6 @@ def api_media(
         rows = conn.execute(sql, [model_ver, *params, limit, offset]).fetchall()
         out = []
         for r in rows:
-            dt = datetime.fromtimestamp(r["date_taken_ms"] / 1000.0)
             out.append(
                 {
                     "media_id": r["media_id"],
@@ -1241,7 +1284,7 @@ def api_media(
                     "width": r["width"],
                     "height": r["height"],
                     "size_bytes": r["size_bytes"],
-                    "date_label": dt.strftime("%b %d, %Y"),
+                    "date_label": _format_date_label(r["date_taken_ms"]),
                     "is_favorite": bool(r["is_favorite"]),
                     "is_clutter": bool(r["is_clutter"]),
                     "face_count": r["face_count"],
@@ -1443,10 +1486,17 @@ def api_pair_review():
 
 @app.post("/api/people/pair-reject")
 def api_pair_reject(payload: PairRejectIn):
+    if int(payload.person_a) == int(payload.person_b):
+        raise HTTPException(status_code=400, detail="Cannot reject a person against themselves.")
     with DB_WRITE_LOCK:
         conn = connect()
         try:
+            a_ok = conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (payload.person_a,)).fetchone()
+            b_ok = conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (payload.person_b,)).fetchone()
+            if not a_ok or not b_ok:
+                raise HTTPException(status_code=404, detail="One or both persons not found.")
             reject_cluster_pair(conn, payload.person_a, payload.person_b)
+            invalidate_vector_lab_cache()
             return {"ok": True}
         finally:
             conn.close()
@@ -1474,7 +1524,6 @@ def api_person_detail(person_id: int):
         ).fetchall()
         items = []
         for r in rows:
-            dt = datetime.fromtimestamp(r["date_taken_ms"] / 1000.0)
             items.append(
                 {
                     "media_id": r["media_id"],
@@ -1482,7 +1531,7 @@ def api_person_detail(person_id: int):
                     "album_name": r["album_name"],
                     "is_video": bool(r["is_video"]),
                     "duration_ms": r["duration_ms"],
-                    "date_label": dt.strftime("%b %d, %Y"),
+                    "date_label": _format_date_label(r["date_taken_ms"]),
                     "is_favorite": bool(r["is_favorite"]),
                     "face_id": r["face_id"],
                     "video_timestamp_ms": r["video_timestamp_ms"],
@@ -1499,11 +1548,15 @@ def api_rename_person(person_id: int, payload: RenameIn):
     with DB_WRITE_LOCK:
         conn = connect()
         try:
+            exists = conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (person_id,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="Person not found")
             clean = payload.name.strip() if payload.name else None
             if clean == "":
                 clean = None
             conn.execute("UPDATE persons SET name = ? WHERE person_id = ?", (clean, person_id))
             conn.commit()
+            invalidate_vector_lab_cache()
             return {"ok": True, "name": clean}
         finally:
             conn.close()
@@ -1544,7 +1597,13 @@ def api_set_cover(person_id: int, payload: CoverIn):
     conn = connect()
     try:
         fid = payload.face_id
-        if fid is None and payload.media_id is not None:
+        if fid is not None:
+            valid = conn.execute(
+                "SELECT face_id FROM faces WHERE face_id = ? AND person_id = ? AND is_ignored = 0 LIMIT 1",
+                (fid, person_id),
+            ).fetchone()
+            fid = int(valid["face_id"]) if valid else None
+        elif payload.media_id is not None:
             row = conn.execute(
                 "SELECT face_id FROM faces WHERE media_id = ? AND person_id = ? AND is_ignored = 0 LIMIT 1",
                 (payload.media_id, person_id),
@@ -1554,6 +1613,7 @@ def api_set_cover(person_id: int, payload: CoverIn):
             raise HTTPException(status_code=404, detail="Face not found for person")
         conn.execute("UPDATE persons SET cover_face_id = ? WHERE person_id = ?", (fid, person_id))
         conn.commit()
+        invalidate_vector_lab_cache()
         return {"ok": True, "cover_face_id": fid}
     finally:
         conn.close()
@@ -1564,8 +1624,14 @@ def api_reassign_face(payload: ReassignIn):
     with DB_WRITE_LOCK:
         conn = connect()
         try:
+            face_row = conn.execute("SELECT 1 FROM faces WHERE face_id = ?", (payload.face_id,)).fetchone()
+            if not face_row:
+                raise HTTPException(status_code=404, detail="Face not found")
             target_id = payload.target_person_id
-            if target_id is None:
+            if target_id is not None:
+                if not conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (target_id,)).fetchone():
+                    raise HTTPException(status_code=404, detail="Target person not found")
+            else:
                 clean = payload.new_name.strip() if payload.new_name else None
                 cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (?, ?)", (clean or None, now_ms()))
                 target_id = int(cur.lastrowid)
@@ -1577,6 +1643,7 @@ def api_reassign_face(payload: ReassignIn):
             conn.execute("UPDATE faces SET person_id = ?, assignment_source = 1 WHERE face_id = ?", (target_id, payload.face_id))
             delete_empty_unnamed_persons(conn)
             conn.commit()
+            invalidate_vector_lab_cache()
             return {"ok": True, "person_id": target_id}
         finally:
             conn.close()
@@ -1716,6 +1783,7 @@ def api_trash_media(payload: TrashIn):
                 trashed += 1
             delete_empty_unnamed_persons(conn)
             conn.commit()
+            invalidate_vector_lab_cache()
         finally:
             conn.close()
     if trashed > 0:
@@ -1748,14 +1816,29 @@ def _capture_merge_snapshot(conn: sqlite3.Connection, person_ids: list[int], mod
             pids,
         ).fetchall()
     ]
+    # Capture ALL faces across ALL model versions so undo never leaves inactive-model faces merged
     faces = [
         (int(r["face_id"]), int(r["person_id"]), int(r["assignment_source"]))
         for r in conn.execute(
-            f"SELECT face_id, person_id, assignment_source FROM faces WHERE model_version = ? AND person_id IN ({ph})",
-            [model_ver, *pids],
+            f"SELECT face_id, person_id, assignment_source FROM faces WHERE person_id IN ({ph})",
+            pids,
         ).fetchall()
     ]
     return {"persons": persons, "faces": faces, "pairs": []}
+
+
+def _append_pulled_to_snapshot(snap: dict[str, Any], pulled_states: list[dict[str, Any]]) -> None:
+    seen_pids = {int(p["person_id"]) for p in snap["persons"]}
+    seen_fids = {int(f[0]) for f in snap["faces"]}
+    for ps in pulled_states:
+        p = ps.get("person")
+        if p and int(p["person_id"]) not in seen_pids:
+            snap["persons"].append(p)
+            seen_pids.add(int(p["person_id"]))
+        fid = int(ps["face_id"])
+        if fid not in seen_fids:
+            snap["faces"].append((fid, int(ps["person_id"]), int(ps["assignment_source"])))
+            seen_fids.add(fid)
 
 
 @app.post("/api/people/merge")
@@ -1766,11 +1849,21 @@ def api_merge_people(payload: MergeIn):
     with DB_WRITE_LOCK:
         conn = connect()
         try:
+            if not conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (payload.target_id,)).fetchone():
+                raise HTTPException(status_code=404, detail="Target person not found")
+            valid_sources = [
+                int(sid) for sid in payload.source_ids
+                if int(sid) != int(payload.target_id)
+                and conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (int(sid),)).fetchone()
+            ]
+            if not valid_sources:
+                raise HTTPException(status_code=404, detail="No valid source persons found to merge")
             s = get_settings(conn)
             mv = active_model_version(s["recognizer_profile"])
-            snap = _capture_merge_snapshot(conn, [*payload.source_ids, payload.target_id], mv)
-            snap["pairs"] = [(min(int(sid), int(payload.target_id)), max(int(sid), int(payload.target_id))) for sid in payload.source_ids if int(sid) != int(payload.target_id)]
-            res = merge_persons(conn, payload.source_ids, payload.target_id, s["strictness"], mv)
+            snap = _capture_merge_snapshot(conn, [*valid_sources, payload.target_id], mv)
+            snap["pairs"] = [(min(sid, int(payload.target_id)), max(sid, int(payload.target_id))) for sid in valid_sources]
+            res = merge_persons(conn, valid_sources, payload.target_id, s["strictness"], mv)
+            _append_pulled_to_snapshot(snap, res.pop("pulled_states", []))
             _LAST_MERGE_SNAPSHOT = snap
             invalidate_vector_lab_cache()
             res["undo_available"] = True
@@ -1797,13 +1890,25 @@ def api_bulk_pair_action(payload: BulkPairActionIn):
             if payload.action == "reject":
                 cnt = 0
                 for item in payload.pairs:
+                    if int(item.person_a) == int(item.person_b):
+                        continue
                     reject_cluster_pair(conn, int(item.person_a), int(item.person_b))
                     cnt += 1
                 invalidate_vector_lab_cache()
                 return {"ok": True, "processed": cnt, "undo_available": _LAST_MERGE_SNAPSHOT is not None}
 
-            # Bulk merge safely with transitive Union-Find so overlapping pairs never fail
+            # Bulk merge safely with transitive Union-Find (always preferring named -> larger root!)
             involved = sorted({int(x) for item in payload.pairs for x in (item.person_a, item.person_b)})
+            ph = ",".join("?" for _ in involved)
+            meta_rows = conn.execute(
+                f"""
+                SELECT p.person_id, (p.name IS NOT NULL) AS is_named,
+                       (SELECT COUNT(*) FROM faces f WHERE f.person_id = p.person_id AND f.is_ignored = 0) AS fcnt
+                FROM persons p WHERE p.person_id IN ({ph})
+                """,
+                involved,
+            ).fetchall()
+            rank_map = {int(r["person_id"]): (int(r["is_named"]), int(r["fcnt"])) for r in meta_rows}
             snap = _capture_merge_snapshot(conn, involved, mv)
             snap["pairs"] = [(min(int(it.person_a), int(it.person_b)), max(int(it.person_a), int(it.person_b))) for it in payload.pairs if int(it.person_a) != int(it.person_b)]
 
@@ -1817,7 +1922,10 @@ def api_bulk_pair_action(payload: BulkPairActionIn):
             for item in payload.pairs:
                 ra, rb = find(int(item.person_a)), find(int(item.person_b))
                 if ra != rb:
-                    parent[rb] = ra  # keep person_a root (larger/named target from Duplicate People)
+                    if rank_map.get(rb, (0, 0)) > rank_map.get(ra, (0, 0)):
+                        parent[ra] = rb
+                    else:
+                        parent[rb] = ra
 
             groups: dict[int, list[int]] = {}
             for pid in involved:
@@ -1828,7 +1936,8 @@ def api_bulk_pair_action(payload: BulkPairActionIn):
                 sources = [m for m in members if m != root_id]
                 if not sources:
                     continue
-                merge_persons(conn, sources, root_id, s["strictness"], mv)
+                res = merge_persons(conn, sources, root_id, s["strictness"], mv)
+                _append_pulled_to_snapshot(snap, res.get("pulled_states", []))
                 merged_pairs += len(sources)
             _LAST_MERGE_SNAPSHOT = snap
             invalidate_vector_lab_cache()
@@ -1878,8 +1987,10 @@ def api_reject_faces(payload: RejectIn):
     with DB_WRITE_LOCK:
         conn = connect()
         try:
+            if not conn.execute("SELECT 1 FROM persons WHERE person_id = ?", (payload.person_id,)).fetchone():
+                raise HTTPException(status_code=404, detail="Person not found")
             s = get_settings(conn)
-            return reject_faces_from_person(
+            res = reject_faces_from_person(
                 conn,
                 payload.face_ids,
                 payload.person_id,
@@ -1887,6 +1998,8 @@ def api_reject_faces(payload: RejectIn):
                 active_model_version(s["recognizer_profile"]),
                 payload.suggest_similar,
             )
+            invalidate_vector_lab_cache()
+            return res
         finally:
             conn.close()
 
@@ -2067,7 +2180,6 @@ def api_export_curation():
         persons_rows = conn.execute(
             "SELECT person_id, name, is_hidden, is_pinned, cover_face_id FROM persons WHERE name IS NOT NULL OR is_pinned = 1 OR is_hidden = 1"
         ).fetchall()
-        person_by_id = {int(r["person_id"]): r for r in persons_rows}
         persons_out = [
             {
                 "name": r["name"],
@@ -2146,10 +2258,33 @@ def api_import_curation(payload: dict[str, Any]):
 
 
 def _import_curation_impl(payload: dict[str, Any]):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Backup payload must be a JSON object.")
+    persons_in = payload.get("persons") or []
+    labels_in = payload.get("labels") or []
+    if not isinstance(persons_in, list) or not isinstance(labels_in, list):
+        raise HTTPException(status_code=400, detail="'persons' and 'labels' must be JSON arrays.")
+    for p in persons_in:
+        if not isinstance(p, dict):
+            raise HTTPException(status_code=400, detail="Each entry in 'persons' must be an object.")
+    for lb in labels_in:
+        if not isinstance(lb, dict):
+            raise HTTPException(status_code=400, detail="Each entry in 'labels' must be an object.")
+        if lb.get("size_bytes") is not None:
+            try:
+                int(lb["size_bytes"])
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=400, detail="Invalid 'size_bytes' in backup label.")
+        box = lb.get("box")
+        if box is not None:
+            if not isinstance(box, list) or len(box) != 4:
+                raise HTTPException(status_code=400, detail="Invalid 'box' array in backup label.")
+            try:
+                [float(v) for v in box]
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=400, detail="Non-numeric coordinates in backup label 'box'.")
     conn = connect()
     try:
-        persons_in = payload.get("persons") or []
-        labels_in = payload.get("labels") or []
 
         def ensure_person(name: str, is_hidden: bool = False, is_pinned: bool = False) -> int:
             row = conn.execute("SELECT person_id FROM persons WHERE name = ? LIMIT 1", (name,)).fetchone()

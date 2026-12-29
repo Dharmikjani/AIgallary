@@ -21,6 +21,12 @@ class EdgeFaceEmbedder(
 ) : AutoCloseable {
 
     private val inputName: String = session.inputNames.first()
+    private val planeSize: Int = FaceAligner.ALIGNED_SIZE * FaceAligner.ALIGNED_SIZE
+    private val inputData: FloatArray = FloatArray(3 * planeSize)
+    private val inputBuffer: FloatBuffer = FloatBuffer.wrap(inputData)
+    private val inputShape: LongArray = longArrayOf(
+        1L, 3L, FaceAligner.ALIGNED_SIZE.toLong(), FaceAligner.ALIGNED_SIZE.toLong()
+    )
 
     constructor(
         env: OrtEnvironment,
@@ -53,48 +59,47 @@ class EdgeFaceEmbedder(
         val orig = runSingle(alignedFace, flipHorizontal = false)
         val doFlip = useFlipTta ?: enableFlipTta
         if (!doFlip) {
-            return l2Normalize(orig)
+            return orig
         }
         val flipped = runSingle(alignedFace, flipHorizontal = true)
-        val combined = FloatArray(orig.size) { i -> orig[i] + flipped[i] }
-        return l2Normalize(combined)
+        for (i in orig.indices) orig[i] += flipped[i]
+        return l2NormalizeInPlace(orig)
     }
 
     private fun runSingle(alignedFace: RgbImageBuffer, flipHorizontal: Boolean): FloatArray {
         val size = FaceAligner.ALIGNED_SIZE
-        val planeSize = size * size
-        val data = FloatArray(3 * planeSize)
+        val pSize = planeSize
+        val pSize2 = pSize * 2
+        val data = inputData
         val pixels = alignedFace.argbPixels
+        val lut = NORM_LUT
 
         for (y in 0 until size) {
             val row = y * size
             for (x in 0 until size) {
                 val srcX = if (flipHorizontal) (size - 1 - x) else x
                 val p = pixels[row + srcX]
-                val r = (p ushr 16) and 0xFF
-                val g = (p ushr 8) and 0xFF
-                val b = p and 0xFF
                 val dstIdx = row + x
                 if (useBgr) {
-                    data[dstIdx] = (b / 127.5f) - 1.0f
-                    data[planeSize + dstIdx] = (g / 127.5f) - 1.0f
-                    data[2 * planeSize + dstIdx] = (r / 127.5f) - 1.0f
+                    data[dstIdx] = lut[p and 0xFF]
+                    data[pSize + dstIdx] = lut[(p ushr 8) and 0xFF]
+                    data[pSize2 + dstIdx] = lut[(p ushr 16) and 0xFF]
                 } else {
-                    data[dstIdx] = (r / 127.5f) - 1.0f
-                    data[planeSize + dstIdx] = (g / 127.5f) - 1.0f
-                    data[2 * planeSize + dstIdx] = (b / 127.5f) - 1.0f
+                    data[dstIdx] = lut[(p ushr 16) and 0xFF]
+                    data[pSize + dstIdx] = lut[(p ushr 8) and 0xFF]
+                    data[pSize2 + dstIdx] = lut[p and 0xFF]
                 }
             }
         }
 
-        val shape = longArrayOf(1L, 3L, size.toLong(), size.toLong())
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { inputTensor ->
+        inputBuffer.clear()
+        OnnxTensor.createTensor(env, inputBuffer, inputShape).use { inputTensor ->
             session.run(mapOf(inputName to inputTensor)).use { result ->
                 val outTensor = result[0] as OnnxTensor
                 val fb = outTensor.floatBuffer
                 val raw = FloatArray(fb.remaining())
                 fb.get(raw)
-                return l2Normalize(raw)
+                return l2NormalizeInPlace(raw)
             }
         }
     }
@@ -104,12 +109,21 @@ class EdgeFaceEmbedder(
     }
 
     companion object {
+        private val NORM_LUT = FloatArray(256) { i -> (i / 127.5f) - 1.0f }
+
         fun l2Normalize(vec: FloatArray): FloatArray {
+            val copy = vec.copyOf()
+            return l2NormalizeInPlace(copy)
+        }
+
+        private fun l2NormalizeInPlace(vec: FloatArray): FloatArray {
             var sumSq = 0.0
             for (v in vec) sumSq += v * v
             val norm = sqrt(sumSq).toFloat()
             if (norm < 1e-8f) return vec
-            return FloatArray(vec.size) { i -> vec[i] / norm }
+            val inv = 1f / norm
+            for (i in vec.indices) vec[i] *= inv
+            return vec
         }
 
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {

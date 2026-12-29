@@ -2,6 +2,7 @@ package com.djgallery.app
 
 import android.app.Application
 import android.os.Build
+import androidx.room.withTransaction
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
@@ -44,7 +45,8 @@ class DJGalleryApplication : Application(), ImageLoaderFactory {
             mediaDao = database.mediaDao(),
             faceDao = database.faceDao(),
             personDao = database.personDao(),
-            clusteringManager = clusteringManager
+            clusteringManager = clusteringManager,
+            withDbTransaction = { block -> database.withTransaction { block() } }
         )
     }
 

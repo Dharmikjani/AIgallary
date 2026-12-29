@@ -3,10 +3,14 @@ package com.djgallery.app.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
+import android.graphics.ImageDecoder as PlatformImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 object ImageDecoder {
     /**
@@ -14,10 +18,52 @@ object ImageDecoder {
      * catching unreadable/corrupted/restricted URIs so one bad file never stalls the scan.
      */
     fun decodeScaledRgb(context: Context, uriString: String, maxDim: Int = 1024): RgbImageBuffer? {
+        val uri = Uri.parse(uriString)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            decodeViaPlatformDecoder(context, uri, maxDim)?.let { return it }
+        }
+        return decodeViaBitmapFactory(context, uri, maxDim)
+    }
+
+    /** Single-pass native decode (bounds + resize + EXIF orientation + HEIF) on Android 9+ (API 28+). */
+    private fun decodeViaPlatformDecoder(context: Context, uri: Uri, maxDim: Int): RgbImageBuffer? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        var bitmap: Bitmap? = null
+        return try {
+            val source = PlatformImageDecoder.createSource(context.contentResolver, uri)
+            bitmap = PlatformImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = PlatformImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+                val iw = info.size.width
+                val ih = info.size.height
+                val maxSide = max(iw, ih)
+                if (maxSide > maxDim && maxSide > 0) {
+                    val scale = maxDim.toFloat() / maxSide.toFloat()
+                    decoder.setTargetSize(
+                        (iw * scale).roundToInt().coerceAtLeast(1),
+                        (ih * scale).roundToInt().coerceAtLeast(1)
+                    )
+                }
+            }
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return null
+            val pixels = IntArray(w * h)
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            RgbImageBuffer(w, h, pixels)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (bitmap != null && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    private fun decodeViaBitmapFactory(context: Context, uri: Uri, maxDim: Int): RgbImageBuffer? {
         var decoded: Bitmap? = null
         var oriented: Bitmap? = null
         return try {
-            val uri = Uri.parse(uriString)
             val resolver = context.contentResolver
 
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

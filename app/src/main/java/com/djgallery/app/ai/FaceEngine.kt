@@ -36,10 +36,12 @@ class FaceEngine(
     private val mediaDao: MediaDao,
     private val faceDao: FaceDao,
     private val personDao: PersonDao,
-    val clusteringManager: FaceClusteringManager
+    val clusteringManager: FaceClusteringManager,
+    private val withDbTransaction: suspend (suspend () -> Unit) -> Unit = { block -> block() }
 ) {
     private val loadMutex = Mutex()
     private val ortEnv: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
+    private var reusableTilePixels: IntArray = IntArray(0)
 
     @Volatile
     private var detector: ScrfdDetector? = null
@@ -162,17 +164,18 @@ class FaceEngine(
         val minDetDim = detections.minOfOrNull { min(it.right - it.left, it.bottom - it.top) } ?: 999f
         val needsZoom = videoTimestampMs == null &&
             max(rgbImage.width, rgbImage.height) >= 960 &&
-            ((detections.size >= 3 && minDetDim < 75f) || detections.size >= 6)
+            ((detections.size >= 3 && minDetDim < 75f) || (detections.size >= 6 && minDetDim < 96f))
         if (needsZoom) {
             val iw = rgbImage.width
             val ih = rgbImage.height
             val ar = iw.toFloat() / max(1, ih).toFloat()
+            // Use 1.25 ratio cutoff so standard 4:3 (1.33) & 3:4 (0.75) phone shots run 2 tiles instead of 4
             val (tw, th, offsets) = when {
-                ar >= 1.35f -> {
+                ar >= 1.25f -> {
                     val w = (iw * 0.60f).roundToInt().coerceAtLeast(1)
                     Triple(w, ih, listOf(0 to 0, max(0, iw - w) to 0))
                 }
-                ar <= (1f / 1.35f) -> {
+                ar <= (1f / 1.25f) -> {
                     val h = (ih * 0.60f).roundToInt().coerceAtLeast(1)
                     Triple(iw, h, listOf(0 to 0, 0 to max(0, ih - h)))
                 }
@@ -192,12 +195,16 @@ class FaceEngine(
                 }
             }
             val combined = ArrayList<DetectedFace>(detections)
+            val neededTileLen = tw * th
+            if (reusableTilePixels.size != neededTileLen) {
+                reusableTilePixels = IntArray(neededTileLen)
+            }
+            val tilePixels = reusableTilePixels
+            val tileBuf = RgbImageBuffer(tw, th, tilePixels)
             for ((ox, oy) in offsets) {
-                val tilePixels = IntArray(tw * th)
                 for (row in 0 until th) {
                     System.arraycopy(rgbImage.argbPixels, (oy + row) * iw + ox, tilePixels, row * tw, tw)
                 }
-                val tileBuf = RgbImageBuffer(tw, th, tilePixels)
                 val tileDets = det.detect(tileBuf, scoreThreshold = scoreThreshold, nmsThreshold = 0.40f)
                 for (td in tileDets) {
                     combined.add(
@@ -417,7 +424,9 @@ class FaceEngine(
                             modelVersion = modelVersion,
                             det = detector!!,
                             emb = embedder!!,
-                            videoTimestampMs = tsMs
+                            videoTimestampMs = tsMs,
+                            enableFlipTta = enableFlipTta,
+                            isExtremeRecognizer = recognizerProfile == RecognizerProfile.EXTREME_ADAFACE
                         )
                     }
                     rawFaces.addAll(frameFaces)
@@ -450,17 +459,20 @@ class FaceEngine(
 
         val deduped = deduplicateVideoFaces(rawFaces, VIDEO_DEDUP_SIM)
         val transferCands = loadTransferCandidates(media.mediaStoreId, modelVersion)
-        faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
-        val insertedIds = insertWithLabelTransfer(deduped, transferCands)
+        var insertedIds: List<Long> = emptyList()
+        withDbTransaction {
+            faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
+            insertedIds = insertWithLabelTransfer(deduped, transferCands)
+            mediaDao.updateFaceScanStatus(
+                media.mediaStoreId,
+                MediaEntity.STATUS_SCANNED,
+                modelVersion,
+                media.dateModifiedSec
+            )
+        }
         Log.i(
             TAG,
             "video=${media.mediaStoreId} raw=${rawFaces.size} deduped=${insertedIds.size} v=$modelVersion elapsed=${SystemClock.elapsedRealtime() - tStart}ms"
-        )
-        mediaDao.updateFaceScanStatus(
-            media.mediaStoreId,
-            MediaEntity.STATUS_SCANNED,
-            modelVersion,
-            media.dateModifiedSec
         )
         return insertedIds
     }
@@ -599,10 +611,38 @@ class FaceEngine(
             return@withContext emptyList()
         }
         val decodeMs = SystemClock.elapsedRealtime() - tDecode
-
-        // Exact duplicate skip: require non-zero dHash + sizeBytes + aspect ratio match
         val dHash = PerceptualHash.computeDHash(rgbImage)
-        mediaDao.updateDHash(media.mediaStoreId, dHash)
+        return@withContext processPrefetchedImage(
+            media = media,
+            rgbImage = rgbImage,
+            dHash = dHash,
+            decodeMs = decodeMs,
+            speedMode = speedMode,
+            recognizerProfile = recognizerProfile,
+            enableFlipTta = enableFlipTta,
+            scoreThreshold = scoreThreshold,
+            skipExactDupCheck = skipExactDupCheck
+        )
+    }
+
+    /**
+     * Processes an already-decoded image (used by both [processSingleMedia] and IO prefetch pipeline),
+     * committing all per-photo Room writes in one atomic transaction.
+     */
+    suspend fun processPrefetchedImage(
+        media: MediaEntity,
+        rgbImage: RgbImageBuffer,
+        dHash: Long,
+        decodeMs: Long,
+        speedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
+        recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
+        enableFlipTta: Boolean = true,
+        scoreThreshold: Float = 0.45f,
+        skipExactDupCheck: Boolean = false
+    ): List<Long> = withContext(Dispatchers.Default) {
+        val modelVersion = recognizerProfile.modelVersion
+
+        // Exact duplicate skip: indexed B-tree lookup on (dHash, sizeBytes) + aspect ratio match
         if (!skipExactDupCheck && dHash != 0L && media.sizeBytes > 0L) {
             val dup = mediaDao.findExactDuplicateScanned(dHash, media.sizeBytes, modelVersion, media.mediaStoreId)
             if (dup != null) {
@@ -613,9 +653,18 @@ class FaceEngine(
                     currAspect
                 }
                 if (abs(currAspect - dupAspect) < 0.02f) {
-                    faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
+                    val existingLocked = faceDao.getFacesForMedia(media.mediaStoreId)
+                        .filter { it.modelVersion == modelVersion && it.assignmentSource != FaceEntity.SOURCE_AUTO }
                     val cloned = faceDao.getFacesForMedia(dup.mediaStoreId)
                         .filter { it.modelVersion == modelVersion && !it.isIgnored }
+                        .filter { sf ->
+                            existingLocked.none { el ->
+                                boxIou(
+                                    sf.leftNorm, sf.topNorm, sf.rightNorm, sf.bottomNorm,
+                                    el.leftNorm, el.topNorm, el.rightNorm, el.bottomNorm
+                                ) >= 0.65f
+                            }
+                        }
                         .map { sf ->
                             sf.copy(
                                 faceId = 0L,
@@ -626,14 +675,19 @@ class FaceEngine(
                                 videoTimestampMs = null
                             )
                         }
-                    val clonedIds = if (cloned.isNotEmpty()) faceDao.insertFaces(cloned) else emptyList()
+                    var clonedIds: List<Long> = emptyList()
+                    withDbTransaction {
+                        mediaDao.updateDHash(media.mediaStoreId, dHash)
+                        faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
+                        clonedIds = if (cloned.isNotEmpty()) faceDao.insertFaces(cloned) else emptyList()
+                        mediaDao.updateFaceScanStatus(
+                            media.mediaStoreId,
+                            MediaEntity.STATUS_SCANNED,
+                            modelVersion,
+                            media.dateModifiedSec
+                        )
+                    }
                     Log.i(TAG, "media=${media.mediaStoreId} exact dup of ${dup.mediaStoreId} cloned=${clonedIds.size} faces v=$modelVersion")
-                    mediaDao.updateFaceScanStatus(
-                        media.mediaStoreId,
-                        MediaEntity.STATUS_SCANNED,
-                        modelVersion,
-                        media.dateModifiedSec
-                    )
                     return@withContext clonedIds
                 }
             }
@@ -641,7 +695,6 @@ class FaceEngine(
 
         // Preserve other model versions and user-confirmed/manual faces
         val transferCands = loadTransferCandidates(media.mediaStoreId, modelVersion)
-        faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
 
         val tWork = SystemClock.elapsedRealtime()
         val extracted = loadMutex.withLock {
@@ -659,18 +712,22 @@ class FaceEngine(
             )
         }
         val newFaces = extracted.map { it.first }
-        val insertedIds = insertWithLabelTransfer(newFaces, transferCands)
+        var insertedIds: List<Long> = emptyList()
+        withDbTransaction {
+            mediaDao.updateDHash(media.mediaStoreId, dHash)
+            faceDao.deleteAutoFacesForMedia(media.mediaStoreId, modelVersion)
+            insertedIds = insertWithLabelTransfer(newFaces, transferCands)
+            mediaDao.updateFaceScanStatus(
+                media.mediaStoreId,
+                MediaEntity.STATUS_SCANNED,
+                modelVersion,
+                media.dateModifiedSec
+            )
+        }
         val workMs = SystemClock.elapsedRealtime() - tWork
         Log.i(
             TAG,
             "media=${media.mediaStoreId} (${rgbImage.width}x${rgbImage.height}) faces=${insertedIds.size} v=$modelVersion decode=${decodeMs}ms work=${workMs}ms"
-        )
-
-        mediaDao.updateFaceScanStatus(
-            media.mediaStoreId,
-            MediaEntity.STATUS_SCANNED,
-            modelVersion,
-            media.dateModifiedSec
         )
         return@withContext insertedIds
     }
@@ -747,7 +804,6 @@ class FaceEngine(
         private const val TAG = "FaceEngine"
         private const val COPY_BUFFER_BYTES = 64 * 1024
         const val MODEL_VERSION = 2
-        const val EMBEDDER_ASSET = "models/adaface_ir_101.onnx"
         const val EMBEDDER_USE_BGR = true
         const val ENABLE_FLIP_TTA = true
         const val MAX_VIDEO_KEYFRAMES = 6

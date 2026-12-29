@@ -798,6 +798,8 @@ class FaceClusteringManager(
             )
 
             val autoPulledIds = ArrayList<Long>()
+            val extraPersonsSnap = ArrayList<PersonEntity>()
+            val extraFacesSnap = ArrayList<Triple<Long, Long, Int>>()
             for ((pid, pFaces) in facesByPerson) {
                 if (pid == targetId) continue
                 val person = personById[pid] ?: continue
@@ -818,7 +820,19 @@ class FaceClusteringManager(
                     samePhotoAllowSim = cfg.samePhotoAllowSim,
                     eventBurstBonus = cfg.eventBurstBonus
                 )
-                if (matched == targetId) autoPulledIds.add(onlyFace.faceId)
+                if (matched == targetId) {
+                    autoPulledIds.add(onlyFace.faceId)
+                    extraPersonsSnap.add(person)
+                    extraFacesSnap.add(Triple(onlyFace.faceId, pid, onlyFace.assignmentSource))
+                }
+            }
+            if (extraPersonsSnap.isNotEmpty()) {
+                lastMergeSnapshot?.let { snap ->
+                    lastMergeSnapshot = snap.copy(
+                        persons = snap.persons + extraPersonsSnap,
+                        faceAssignments = snap.faceAssignments + extraFacesSnap
+                    )
+                }
             }
 
             if (autoPulledIds.isNotEmpty()) {
@@ -847,24 +861,27 @@ class FaceClusteringManager(
 
             for (faceId in faceIds) {
                 val existing = faceDao.getFaceById(faceId) ?: continue
+                if (existing.modelVersion != modelVersion || existing.isIgnored) continue
                 previousStates.add(
                     FacePreviousState(existing.faceId, existing.personId, existing.assignmentSource)
                 )
-                if (existing.modelVersion == modelVersion) {
-                    existing.embedding?.let { rejectedEmbeddings.add(EmbeddingCodec.decode(it)) }
-                }
+                existing.embedding?.let { rejectedEmbeddings.add(EmbeddingCodec.decode(it)) }
                 faceDao.insertNegativeConstraint(
                     NegativeConstraintEntity(faceId = faceId, blockedPersonId = rejectedPersonId)
                 )
                 faceDao.updateFaceAssignment(faceId, null, FaceEntity.SOURCE_AUTO)
             }
 
-            val remainingPersons = buildClusterPersons(modelVersion, mediaMeta)
+            val remainingPersons = buildClusterPersons(modelVersion, mediaMeta).toMutableList()
+            val remainingFacesByPid = HashMap<Long, MutableList<MultiAnchorClusteringCore.ClusterFace>>()
+            val remainingIdxByPid = HashMap<Long, Int>()
+            remainingPersons.forEachIndexed { idx, cp -> remainingIdxByPid[cp.personId] = idx }
             val constraints = faceDao.getAllNegativeConstraints()
                 .groupBy({ it.faceId }, { it.blockedPersonId })
                 .mapValues { it.value.toSet() }
 
-            for (faceId in faceIds) {
+            for (prev in previousStates) {
+                val faceId = prev.faceId
                 val face = faceDao.getFaceById(faceId) ?: continue
                 val cf = toClusterFace(face, modelVersion, mediaMeta) ?: continue
                 val blocked = constraints[faceId].orEmpty()
@@ -879,7 +896,26 @@ class FaceClusteringManager(
                     samePhotoAllowSim = cfg.samePhotoAllowSim,
                     marginMin = cfg.marginMin
                 )
-                val nextPersonId = match ?: personDao.insertPerson(PersonEntity())
+                val nextPersonId = match ?: run {
+                    val newPid = personDao.insertPerson(PersonEntity())
+                    val list = mutableListOf(cf.copy(personId = newPid))
+                    remainingFacesByPid[newPid] = list
+                    remainingIdxByPid[newPid] = remainingPersons.size
+                    remainingPersons.add(MultiAnchorClusteringCore.buildClusterPerson(newPid, false, list))
+                    newPid
+                }
+                if (match != null) {
+                    val list = remainingFacesByPid.getOrPut(match) { mutableListOf() }
+                    list.add(cf.copy(personId = match))
+                    val idx = remainingIdxByPid[match]
+                    if (idx != null) {
+                        remainingPersons[idx] = MultiAnchorClusteringCore.buildClusterPerson(
+                            match,
+                            remainingPersons[idx].isNamed,
+                            list
+                        )
+                    }
+                }
                 faceDao.updateFaceAssignment(faceId, nextPersonId, FaceEntity.SOURCE_AUTO)
             }
 
@@ -1168,8 +1204,8 @@ class FaceClusteringManager(
                 seededByPerson = seededByPerson,
                 coreIds = coreIds,
                 constraints = constraints,
-                minSimThresh = max(0.42f, cfg.assignThreshold + 0.04f),
-                reassignThresh = max(0.48f, cfg.mergeThreshold + 0.04f)
+                minSimThresh = max(0.28f, cfg.assignThreshold + 0.04f),
+                reassignThresh = max(0.34f, cfg.mergeThreshold + 0.04f)
             )
             personDao.deleteEmptyUnnamedPersons()
             refreshSmartCovers(modelVersion)
@@ -1489,7 +1525,7 @@ class FaceClusteringManager(
         val pidSet = personIds.toSet()
         val persons = personDao.getAllPersons().filter { it.personId in pidSet }
         val faceAssignments = faceDao.getAllActiveFaces()
-            .filter { it.modelVersion == modelVersion && it.personId != null && it.personId in pidSet }
+            .filter { it.personId != null && it.personId in pidSet }
             .map { Triple(it.faceId, it.personId!!, it.assignmentSource) }
         return MergeUndoSnapshot(persons = persons, faceAssignments = faceAssignments, blockedPairs = pairs)
     }
@@ -1669,6 +1705,12 @@ class FaceClusteringManager(
                 return@withContext pairs.size
             }
             val involved = pairs.flatMap { listOf(it.first, it.second) }.distinct()
+            val involvedSet = involved.toSet()
+            val personById = personDao.getAllPersons().associateBy { it.personId }
+            val faceCountByPid = faceDao.getAllActiveFaces()
+                .filter { it.personId != null && it.personId in involvedSet }
+                .groupingBy { it.personId!! }
+                .eachCount()
             lastMergeSnapshot = captureMergeSnapshot(involved, pairs, modelVersion)
 
             val parent = involved.associateWith { it }.toMutableMap()
@@ -1686,7 +1728,17 @@ class FaceClusteringManager(
             for ((a, b) in pairs) {
                 val ra = find(a)
                 val rb = find(b)
-                if (ra != rb) parent[rb] = ra
+                if (ra != rb) {
+                    val namedA = if (personById[ra]?.name != null) 1 else 0
+                    val namedB = if (personById[rb]?.name != null) 1 else 0
+                    val cntA = faceCountByPid[ra] ?: 0
+                    val cntB = faceCountByPid[rb] ?: 0
+                    if (namedB > namedA || (namedB == namedA && cntB > cntA)) {
+                        parent[ra] = rb
+                    } else {
+                        parent[rb] = ra
+                    }
+                }
             }
             val groups = involved.groupBy { find(it) }
             var mergedCount = 0

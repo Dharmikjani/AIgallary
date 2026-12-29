@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.djgallery.app.DJGalleryApplication
@@ -23,6 +24,8 @@ import com.djgallery.app.MainActivity
 class FaceScanForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var lastWakeLockRenewMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -84,9 +87,11 @@ class FaceScanForegroundService : Service() {
                         startForeground(NOTIFICATION_ID, notification)
                     }
                     isServiceRunning = true
+                    activeInstance = this
                     acquireWakeLockIfNeeded()
                 } catch (_: Throwable) {
                     isServiceRunning = false
+                    activeInstance = null
                     releaseWakeLock()
                     stopSelf()
                 }
@@ -109,16 +114,24 @@ class FaceScanForegroundService : Service() {
 
     override fun onDestroy() {
         isServiceRunning = false
+        if (activeInstance === this) activeInstance = null
         releaseWakeLock()
         super.onDestroy()
     }
 
     private fun acquireWakeLockIfNeeded() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java) ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
-            setReferenceCounted(false)
-            acquire(MAX_WAKE_LOCK_MS)
+        val now = SystemClock.elapsedRealtime()
+        val wl = wakeLock ?: (getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
+            ?.apply { setReferenceCounted(false) }
+            ?.also { wakeLock = it }) ?: return
+        if (!wl.isHeld || (now - lastWakeLockRenewMs) >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+            try {
+                // Reference-counted=false: re-acquiring extends the 30-min timeout cleanly
+                wl.acquire(MAX_WAKE_LOCK_MS)
+                lastWakeLockRenewMs = now
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -141,7 +154,8 @@ class FaceScanForegroundService : Service() {
         private const val CHANNEL_ID = "face_index_channel"
         private const val NOTIFICATION_ID = 4202
         private const val WAKE_LOCK_TAG = "DJGallery:FaceScanWakeLock"
-        private const val MAX_WAKE_LOCK_MS = 30L * 60L * 1000L // 30-minute safety cap
+        private const val MAX_WAKE_LOCK_MS = 30L * 60L * 1000L // 30-minute safety cap per acquire
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10L * 60L * 1000L // renew every 10 min while active
         private const val ACTION_START = "com.djgallery.app.action.SCAN_START"
         private const val ACTION_PAUSE = "com.djgallery.app.action.SCAN_PAUSE"
         private const val ACTION_STOP = "com.djgallery.app.action.SCAN_STOP"
@@ -149,6 +163,14 @@ class FaceScanForegroundService : Service() {
 
         @Volatile
         private var isServiceRunning: Boolean = false
+
+        @Volatile
+        private var activeInstance: FaceScanForegroundService? = null
+
+        fun renewWakeLockIfDue() {
+            if (!isServiceRunning) return
+            activeInstance?.acquireWakeLockIfNeeded()
+        }
 
         private fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

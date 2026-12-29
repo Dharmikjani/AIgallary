@@ -7,27 +7,19 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class StrictnessLevel(
     val label: String,
-    val description: String,
-    val assignThreshold: Float,
-    val mergeThreshold: Float
+    val description: String
 ) {
     STRICT(
         label = "Strict",
-        description = "Prevents mixing similar siblings or lookalikes",
-        assignThreshold = 0.56f,
-        mergeThreshold = 0.62f
+        description = "Prevents mixing similar siblings or lookalikes"
     ),
     BALANCED(
         label = "Balanced",
-        description = "Best everyday balance for lighting and glasses",
-        assignThreshold = 0.46f,
-        mergeThreshold = 0.54f
+        description = "Best everyday balance for lighting and glasses"
     ),
     LOOSE(
         label = "Broad",
-        description = "Matches older photos and tougher side angles",
-        assignThreshold = 0.38f,
-        mergeThreshold = 0.46f
+        description = "Matches older photos and tougher side angles"
     );
 
     companion object {

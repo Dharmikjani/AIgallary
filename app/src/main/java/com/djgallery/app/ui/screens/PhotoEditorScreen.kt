@@ -83,6 +83,7 @@ fun PhotoEditorScreen(
     val scope = rememberCoroutineScope()
 
     var baseBitmap by remember(media.mediaStoreId) { mutableStateOf<Bitmap?>(null) }
+    var loadFailed by remember(media.mediaStoreId) { mutableStateOf(false) }
     var rotationDeg by remember { mutableIntStateOf(0) }
     var flipHorizontal by remember { mutableStateOf(false) }
     var flipVertical by remember { mutableStateOf(false) }
@@ -93,10 +94,13 @@ fun PhotoEditorScreen(
     var isSaving by remember { mutableStateOf(false) }
 
     LaunchedEffect(media.mediaStoreId) {
-        baseBitmap = withContext(Dispatchers.Default) {
+        loadFailed = false
+        val loaded = withContext(Dispatchers.Default) {
             val rgb = ImageDecoder.decodeScaledRgb(context, media.contentUri, maxDim = 1600) ?: return@withContext null
             Bitmap.createBitmap(rgb.argbPixels, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
         }
+        baseBitmap = loaded
+        loadFailed = (loaded == null)
     }
 
     var previewBitmap by remember(media.mediaStoreId) { mutableStateOf<Bitmap?>(null) }
@@ -171,6 +175,12 @@ fun PhotoEditorScreen(
                         contentDescription = "Edited preview",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
+                    )
+                } else if (loadFailed) {
+                    Text(
+                        text = "Could not open image for editing.",
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.bodyLarge
                     )
                 } else {
                     CircularProgressIndicator(color = Color.White)

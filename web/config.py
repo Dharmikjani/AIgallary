@@ -36,12 +36,6 @@ DETECTOR_FILES = {
     "balanced": "scrfd_2.5g_bnkps.onnx",
 }
 
-STRICTNESS_LEVELS = {
-    "strict": {"label": "Strict", "assign": 0.56, "merge": 0.62},
-    "balanced": {"label": "Balanced", "assign": 0.46, "merge": 0.54},
-    "broad": {"label": "Broad", "assign": 0.38, "merge": 0.46},
-}
-
 # Per-recognizer calibrated thresholds (w600k_mbf v3 vs AdaFace IR-101 v2 have different cosine spreads)
 MODEL_THRESHOLDS = {
     3: {  # Fast (w600k_mbf, RGB) — calibrated on 584-photo labeled eval (82,910 diff / 4,661 same pairs)

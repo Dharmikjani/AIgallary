@@ -132,18 +132,6 @@ class MediaRepository(
         return null
     }
 
-    fun buildWritePermissionIntent(items: List<MediaEntity>): PendingIntent? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && items.isNotEmpty()) {
-            return try {
-                val uris = items.map { Uri.parse(it.contentUri) }
-                MediaStore.createWriteRequest(context.contentResolver, uris)
-            } catch (_: Exception) {
-                null
-            }
-        }
-        return null
-    }
-
     suspend fun renameMediaFile(item: MediaEntity, newBaseName: String): Boolean = withContext(Dispatchers.IO) {
         try {
             val cleanBase = newBaseName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")

@@ -10,7 +10,8 @@ import androidx.room.PrimaryKey
         Index(value = ["dateTakenMs"]),
         Index(value = ["bucketId"]),
         Index(value = ["faceScanStatus"]),
-        Index(value = ["isTrashed", "dateTakenMs"])
+        Index(value = ["isTrashed", "dateTakenMs"]),
+        Index(value = ["dHash", "sizeBytes"], name = "index_media_items_dHash_sizeBytes")
     ]
 )
 data class MediaEntity(

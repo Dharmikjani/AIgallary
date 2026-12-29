@@ -65,6 +65,11 @@ class FaceIndexWorker(
             if (mediaDao.getPendingForFaceScan(initModelVersion, initialSettings.includeVideosInFaceScan, 1).isEmpty()) {
                 app.mediaRepository.syncWithMediaStore()
             }
+            val initialPending = mediaDao.countPendingImages(
+                modelVersion = initModelVersion,
+                includeVideos = initialSettings.includeVideosInFaceScan
+            )
+            val bulkScanMode = initialPending > BULK_SCAN_THRESHOLD
 
             while (!isStopped) {
                 val currentSettings = prefs.settings.value
@@ -115,7 +120,7 @@ class FaceIndexWorker(
                     }
                 }
 
-                if (batchNewFaces.isNotEmpty()) {
+                if (batchNewFaces.isNotEmpty() && !bulkScanMode) {
                     clustering.assignNewFacesIncremental(
                         newFaceIds = batchNewFaces,
                         strictness = currentSettings.strictness,
@@ -190,7 +195,8 @@ class FaceIndexWorker(
         const val KEY_ERROR = "scan_error"
         private const val CHANNEL_ID = "face_index_channel"
         private const val NOTIFICATION_ID = 4201
-        private const val BATCH_SIZE = 10
+        private const val BATCH_SIZE = 30
+        private const val BULK_SCAN_THRESHOLD = 200
 
         fun enqueue(context: Context, requireCharging: Boolean, replaceExisting: Boolean = false) {
             val constraints = if (requireCharging) {

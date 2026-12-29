@@ -1,4 +1,5 @@
 import gc
+import io
 import math
 import os
 import threading
@@ -190,9 +191,9 @@ def _dynamic_video_keyframes(duration_ms: int, max_frames: int = MAX_VIDEO_KEYFR
 _JPEG_EXTS = {".jpg", ".jpeg", ".jfif"}
 
 
-def _fast_jpeg_header(path: str) -> Tuple[int, int, int]:
-    """Read (width, height, exif_orientation) lazily from JPEG header without decoding pixels."""
-    with Image.open(path) as img:
+def _fast_jpeg_header_from_bytes(raw: bytes) -> Tuple[int, int, int]:
+    """Read (width, height, exif_orientation) lazily from in-memory JPEG bytes without decoding pixels."""
+    with Image.open(io.BytesIO(raw)) as img:
         w, h = img.size
         orient = 1
         try:
@@ -206,19 +207,20 @@ def _fast_jpeg_header(path: str) -> Tuple[int, int, int]:
 
 def load_image_bgr(path: str, max_dim: int = 1024) -> Optional[np.ndarray]:
     """
-    Fast EXIF-safe image loader returning BGR uint8 ndarray downscaled to max_dim.
-    Uses PyTurboJPEG (when installed) or OpenCV IMREAD_REDUCED_COLOR_* on large JPEGs,
-    falling back seamlessly to Pillow draft() + exif_transpose() for HEIC/WebP/PNG/GIF/rotated files.
+    Single-open EXIF-safe image loader returning BGR uint8 ndarray downscaled to max_dim.
+    Reads JPEG bytes once from disk and reuses the in-memory buffer across EXIF header parsing,
+    PyTurboJPEG / OpenCV IMREAD_REDUCED_COLOR_*, and Pillow fallback — avoiding 2–3 disk opens.
     """
     ext = Path(path).suffix.lower()
+    raw: Optional[bytes] = None
     if ext in _JPEG_EXTS:
         try:
-            w, h, orient = _fast_jpeg_header(path)
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            w, h, orient = _fast_jpeg_header_from_bytes(raw)
             max_side = max(w, h)
             if max_side > 0:
                 if _TURBOJPEG is not None and TJPF_BGR is not None:
-                    with open(path, "rb") as fh:
-                        raw = fh.read()
                     if max_side >= max_dim * 4:
                         sf = (1, 4)
                     elif max_side >= max_dim * 2:
@@ -244,8 +246,7 @@ def load_image_bgr(path: str, max_dim: int = 1024) -> Optional[np.ndarray]:
                         flag = cv2.IMREAD_REDUCED_COLOR_2
                     else:
                         flag = cv2.IMREAD_COLOR
-                    # np.fromfile handles Unicode Windows paths safely
-                    raw_buf = np.fromfile(path, dtype=np.uint8)
+                    raw_buf = np.frombuffer(raw, dtype=np.uint8)
                     bgr = cv2.imdecode(raw_buf, flag)
                     if bgr is not None and bgr.size > 0:
                         bh, bw = bgr.shape[:2]
@@ -261,7 +262,8 @@ def load_image_bgr(path: str, max_dim: int = 1024) -> Optional[np.ndarray]:
             pass
 
     try:
-        with Image.open(path) as img:
+        src: Any = io.BytesIO(raw) if raw is not None else path
+        with Image.open(src) as img:
             try:
                 img.draft("RGB", (max_dim, max_dim))
             except Exception:
@@ -344,7 +346,7 @@ def align_face_112(img_bgr: np.ndarray, kps: np.ndarray) -> np.ndarray:
     cd = dst - mean_d
 
     var_s = float(np.sum(cs * cs))
-    if var_s < 1e-6:
+    if not np.isfinite(var_s) or var_s < 1e-6:
         return cv2.resize(img_bgr, (112, 112), interpolation=cv2.INTER_LINEAR)
 
     num_a = float(np.sum(cd[:, 0] * cs[:, 0] + cd[:, 1] * cs[:, 1]))
@@ -762,7 +764,8 @@ class FaceEngine:
             frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            duration_ms = int((frame_count / fps) * 1000) if fps > 0 and frame_count > 0 else 0
+            valid_fps = math.isfinite(fps) and fps > 0.0
+            duration_ms = int((frame_count / fps) * 1000) if valid_fps and frame_count > 0 else 0
 
             if frame_count <= 0:
                 sample_indices = [0]
@@ -800,7 +803,7 @@ class FaceEngine:
                     if mean_diff < 6.0:
                         continue
                 last_processed_thumb = curr_thumb
-                ts_ms = int((idx / fps) * 1000) if fps > 0 else 0
+                ts_ms = int((idx / fps) * 1000) if valid_fps else 0
                 raw_faces.extend(
                     self.process_frame(
                         frame,

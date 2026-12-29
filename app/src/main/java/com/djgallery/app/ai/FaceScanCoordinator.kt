@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.djgallery.app.data.local.MediaDao
 import com.djgallery.app.data.local.MediaEntity
+import com.djgallery.app.data.media.MediaRepository
 import com.djgallery.app.data.prefs.AppPreferences
 import com.djgallery.app.data.prefs.ScanSpeedMode
 import kotlinx.coroutines.CancellationException
@@ -17,6 +18,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +45,8 @@ class FaceScanCoordinator(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var scanJob: Job? = null
+    @Volatile
+    private var activeScanGeneration: Long = 0L
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
@@ -70,6 +75,7 @@ class FaceScanCoordinator(
         FaceScanForegroundService.start(context, "Loading offline face model...")
 
         scanJob = scope.launch {
+            val myGen = ++activeScanGeneration
             var totalNewFaces = 0
             var processedCount = 0
             try {
@@ -83,11 +89,22 @@ class FaceScanCoordinator(
                     enableFlipTta = settings.enableFlipTta
                 )
                 val scanStartMs = SystemClock.elapsedRealtime()
+                val recentTimestampsMs = ArrayDeque<Long>(ETA_WINDOW_SIZE + 1)
+                var lastIncludeVideos = settings.includeVideosInFaceScan
+                var remainingCount = mediaDao.countPendingImages(
+                    modelVersion = settings.recognizerProfile.modelVersion,
+                    includeVideos = lastIncludeVideos
+                )
+                val bulkScanMode = remainingCount > BULK_SCAN_THRESHOLD
                 _statusMessage.value = "Scanning media..."
 
                 while (true) {
                     val currentSettings = preferences.settings.value
                     val activeModelVersion = currentSettings.recognizerProfile.modelVersion
+                    if (currentSettings.includeVideosInFaceScan != lastIncludeVideos) {
+                        lastIncludeVideos = currentSettings.includeVideosInFaceScan
+                        remainingCount = mediaDao.countPendingImages(activeModelVersion, lastIncludeVideos)
+                    }
                     val batch = mediaDao.getPendingForFaceScan(
                         modelVersion = activeModelVersion,
                         includeVideos = currentSettings.includeVideosInFaceScan,
@@ -96,59 +113,143 @@ class FaceScanCoordinator(
                     if (batch.isEmpty()) break
 
                     val batchNewFaces = ArrayList<Long>()
-                    for (item in batch) {
-                        try {
-                            val newIds = faceEngine.processSingleMedia(
-                                media = item,
-                                speedMode = currentSettings.scanSpeedMode,
-                                recognizerProfile = currentSettings.recognizerProfile,
-                                enableFlipTta = currentSettings.enableFlipTta,
-                                skipClutter = currentSettings.skipClutterInFaceScan,
-                                includeVideos = currentSettings.includeVideosInFaceScan
-                            )
-                            batchNewFaces.addAll(newIds)
-                            totalNewFaces += newIds.size
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "Skipping media ${item.mediaStoreId}: ${t.message}")
-                            mediaDao.updateFaceScanStatus(
-                                item.mediaStoreId,
-                                MediaEntity.STATUS_ERROR,
-                                activeModelVersion,
-                                item.dateModifiedSec
-                            )
-                        }
+                    val skipClutter = currentSettings.skipClutterInFaceScan
+                    val includeVideos = currentSettings.includeVideosInFaceScan
 
-                        processedCount++
-                        val elapsedSec = ((SystemClock.elapsedRealtime() - scanStartMs) / 1000f).coerceAtLeast(0.5f)
-                        val pps = processedCount / elapsedSec
-                        val remaining = mediaDao.countPendingImages(
-                            modelVersion = activeModelVersion,
-                            includeVideos = currentSettings.includeVideosInFaceScan
-                        )
-                        val eta = formatEta(remaining, pps)
-                        _metrics.value = ScanMetrics(photosPerSec = pps, etaText = eta)
-
-                        if (processedCount % 5 == 0 || remaining == 0) {
-                            val notifText = if (eta != null) {
-                                "Scanned $processedCount • $totalNewFaces faces • $eta"
-                            } else {
-                                "Scanned $processedCount • $totalNewFaces faces"
+                    // Overlap IO/image decode + dHash with ONNX inference using a bounded 2-frame channel
+                    coroutineScope {
+                        val prefetchChannel = Channel<PrefetchedMedia>(capacity = PREFETCH_CAPACITY)
+                        launch(Dispatchers.IO) {
+                            try {
+                                for (item in batch) {
+                                    if (item.isTrashed || (skipClutter && MediaRepository.isClutterItem(item))) {
+                                        prefetchChannel.send(PrefetchedMedia(item, skipStatus = MediaEntity.STATUS_SKIPPED))
+                                    } else if (item.isVideo) {
+                                        if (!includeVideos) {
+                                            prefetchChannel.send(PrefetchedMedia(item, skipStatus = MediaEntity.STATUS_SKIPPED))
+                                        } else {
+                                            prefetchChannel.send(PrefetchedMedia(item))
+                                        }
+                                    } else {
+                                        val prefetchedItem = try {
+                                            val t0 = SystemClock.elapsedRealtime()
+                                            val rgb = ImageDecoder.decodeScaledRgb(context, item.contentUri, maxDim = 1024)
+                                            val dHash = if (rgb != null) PerceptualHash.computeDHash(rgb) else 0L
+                                            val decodeMs = SystemClock.elapsedRealtime() - t0
+                                            PrefetchedMedia(
+                                                media = item,
+                                                rgbImage = rgb,
+                                                dHash = dHash,
+                                                decodeMs = decodeMs,
+                                                skipStatus = if (rgb == null) MediaEntity.STATUS_ERROR else null
+                                            )
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (t: Throwable) {
+                                            Log.w(TAG, "Prefetch decode failed ${item.mediaStoreId}: ${t.message}")
+                                            PrefetchedMedia(item, skipStatus = MediaEntity.STATUS_ERROR)
+                                        }
+                                        prefetchChannel.send(prefetchedItem)
+                                    }
+                                }
+                            } finally {
+                                prefetchChannel.close()
                             }
-                            FaceScanForegroundService.updateNotification(context, notifText)
                         }
 
-                        // Thermal throttling: cool down automatically if the phone warms up
-                        val cooldownMs = getThermalCooldownMs(context)
-                        if (cooldownMs > 0L) {
-                            _statusMessage.value = "Cooling down device..."
-                            delay(cooldownMs)
-                            _statusMessage.value = "Scanning media..."
+                        for (prefetched in prefetchChannel) {
+                            val item = prefetched.media
+                            try {
+                                val newIds = when {
+                                    prefetched.skipStatus != null -> {
+                                        if (prefetched.skipStatus == MediaEntity.STATUS_ERROR) {
+                                            Log.w(TAG, "Failed to decode media ${item.mediaStoreId} (${item.mimeType})")
+                                        }
+                                        mediaDao.updateFaceScanStatus(
+                                            item.mediaStoreId,
+                                            prefetched.skipStatus,
+                                            activeModelVersion,
+                                            item.dateModifiedSec
+                                        )
+                                        emptyList()
+                                    }
+                                    item.isVideo -> {
+                                        faceEngine.processSingleMedia(
+                                            media = item,
+                                            speedMode = currentSettings.scanSpeedMode,
+                                            recognizerProfile = currentSettings.recognizerProfile,
+                                            enableFlipTta = currentSettings.enableFlipTta,
+                                            skipClutter = skipClutter,
+                                            includeVideos = includeVideos
+                                        )
+                                    }
+                                    prefetched.rgbImage != null -> {
+                                        faceEngine.processPrefetchedImage(
+                                            media = item,
+                                            rgbImage = prefetched.rgbImage,
+                                            dHash = prefetched.dHash,
+                                            decodeMs = prefetched.decodeMs,
+                                            speedMode = currentSettings.scanSpeedMode,
+                                            recognizerProfile = currentSettings.recognizerProfile,
+                                            enableFlipTta = currentSettings.enableFlipTta
+                                        )
+                                    }
+                                    else -> emptyList()
+                                }
+                                batchNewFaces.addAll(newIds)
+                                totalNewFaces += newIds.size
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Skipping media ${item.mediaStoreId}: ${t.message}")
+                                mediaDao.updateFaceScanStatus(
+                                    item.mediaStoreId,
+                                    MediaEntity.STATUS_ERROR,
+                                    activeModelVersion,
+                                    item.dateModifiedSec
+                                )
+                            }
+
+                            processedCount++
+                            remainingCount = (remainingCount - 1).coerceAtLeast(0)
+                            val nowMs = SystemClock.elapsedRealtime()
+                            recentTimestampsMs.addLast(nowMs)
+                            while (recentTimestampsMs.size > ETA_WINDOW_SIZE) {
+                                recentTimestampsMs.removeFirst()
+                            }
+                            val pps = if (recentTimestampsMs.size >= 2) {
+                                val spanSec = ((recentTimestampsMs.last() - recentTimestampsMs.first()) / 1000f).coerceAtLeast(0.25f)
+                                (recentTimestampsMs.size - 1) / spanSec
+                            } else {
+                                val elapsedSec = ((nowMs - scanStartMs) / 1000f).coerceAtLeast(0.5f)
+                                processedCount / elapsedSec
+                            }
+                            val eta = formatEta(remainingCount, pps)
+                            _metrics.value = ScanMetrics(photosPerSec = pps, etaText = eta)
+
+                            if (processedCount % 5 == 0 || remainingCount == 0) {
+                                FaceScanForegroundService.renewWakeLockIfDue()
+                                val notifText = if (eta != null) {
+                                    "Scanned $processedCount • $totalNewFaces faces • $eta"
+                                } else {
+                                    "Scanned $processedCount • $totalNewFaces faces"
+                                }
+                                FaceScanForegroundService.updateNotification(context, notifText)
+                            }
+
+                            // Thermal pacing: only pause on SEVERE/CRITICAL (OS DVFS handles mild warmth)
+                            val cooldownMs = getThermalCooldownMs(context)
+                            if (cooldownMs > 0L) {
+                                _statusMessage.value = "Cooling down device..."
+                                delay(cooldownMs)
+                                _statusMessage.value = "Scanning media..."
+                            }
                         }
                     }
 
-                    if (batchNewFaces.isNotEmpty()) {
+                    // Skip costly per-batch incremental clustering during bulk scans (> 200 items);
+                    // final reclusterAll() runs cleanly once at the end (Web parity).
+                    if (batchNewFaces.isNotEmpty() && !bulkScanMode) {
                         faceEngine.clusteringManager.assignNewFacesIncremental(
                             newFaceIds = batchNewFaces,
                             strictness = currentSettings.strictness,
@@ -176,15 +277,18 @@ class FaceScanCoordinator(
                 preferences.setLastScanError(msg)
                 _statusMessage.value = null
             } finally {
-                faceEngine.clusteringManager.clearIncrementalCache()
-                _isScanning.value = false
-                _metrics.value = ScanMetrics()
-                FaceScanForegroundService.stop(context)
+                if (activeScanGeneration == myGen) {
+                    faceEngine.clusteringManager.clearIncrementalCache()
+                    _isScanning.value = false
+                    _metrics.value = ScanMetrics()
+                    FaceScanForegroundService.stop(context)
+                }
             }
         }
     }
 
     fun pauseScan() {
+        activeScanGeneration++
         scanJob?.cancel()
         scanJob = null
         FaceIndexWorker.cancel(context)
@@ -210,6 +314,7 @@ class FaceScanCoordinator(
         FaceScanForegroundService.start(context, "Loading SCRFD-10G for 0-face retry...")
 
         scanJob = scope.launch {
+            val myGen = ++activeScanGeneration
             val newFaceIds = ArrayList<Long>()
             try {
                 val items = mediaDao.getNoFacesSnapshot(activeModelVersion)
@@ -275,10 +380,12 @@ class FaceScanCoordinator(
                 preferences.setLastScanError(msg)
                 _statusMessage.value = null
             } finally {
-                faceEngine.clusteringManager.clearIncrementalCache()
-                _isScanning.value = false
-                _metrics.value = ScanMetrics()
-                FaceScanForegroundService.stop(context)
+                if (activeScanGeneration == myGen) {
+                    faceEngine.clusteringManager.clearIncrementalCache()
+                    _isScanning.value = false
+                    _metrics.value = ScanMetrics()
+                    FaceScanForegroundService.stop(context)
+                }
             }
         }
     }
@@ -300,9 +407,20 @@ class FaceScanCoordinator(
             status == BatteryManager.BATTERY_STATUS_FULL
     }
 
+    private data class PrefetchedMedia(
+        val media: MediaEntity,
+        val rgbImage: RgbImageBuffer? = null,
+        val dHash: Long = 0L,
+        val decodeMs: Long = 0L,
+        val skipStatus: Int? = null
+    )
+
     private companion object {
         const val TAG = "FaceScanCoordinator"
-        const val BATCH_SIZE = 10
+        const val BATCH_SIZE = 30
+        const val PREFETCH_CAPACITY = 2
+        const val ETA_WINDOW_SIZE = 30
+        const val BULK_SCAN_THRESHOLD = 200
     }
 }
 
@@ -310,9 +428,8 @@ internal fun getThermalCooldownMs(context: Context): Long {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0L
     val pm = context.getSystemService(PowerManager::class.java) ?: return 0L
     return when {
-        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> 4000L
-        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 1500L
-        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE -> 400L
+        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> 2500L
+        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 800L
         else -> 0L
     }
 }

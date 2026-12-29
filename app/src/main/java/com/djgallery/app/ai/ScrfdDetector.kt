@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.nio.FloatBuffer
+import java.util.Arrays
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -11,6 +12,7 @@ import kotlin.math.roundToInt
 /**
  * Pure Kotlin InsightFace SCRFD (SCRFD-10G / SCRFD-2.5G, 5 keypoints) detector running on ONNX Runtime.
  * Supports disk-path loading to keep memory footprint lean on mobile devices.
+ * Reuses pre-allocated input/output buffers to eliminate GC churn; callers must serialize access.
  * Input: RGB [1, 3, 640, 640] normalized via (pixel - 127.5) / 128.0.
  */
 class ScrfdDetector(
@@ -19,6 +21,17 @@ class ScrfdDetector(
 ) : AutoCloseable {
 
     private val inputName: String = session.inputNames.first()
+    private val planeSize: Int = INPUT_SIZE * INPUT_SIZE
+    private val inputData: FloatArray = FloatArray(3 * planeSize)
+    private val inputBuffer: FloatBuffer = FloatBuffer.wrap(inputData)
+    private val inputShape: LongArray = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+    private val xIndexCache: IntArray = IntArray(INPUT_SIZE)
+    private var lastScaledW: Int = -1
+    private var lastScaledH: Int = -1
+
+    private val scoresByStride = HashMap<Int, FloatArray>(4)
+    private val bboxesByStride = HashMap<Int, FloatArray>(4)
+    private val kpsByStride = HashMap<Int, FloatArray>(4)
 
     constructor(
         env: OrtEnvironment,
@@ -48,15 +61,12 @@ class ScrfdDetector(
         val scaledH = max(1, (image.height * detScale).roundToInt().coerceAtMost(INPUT_SIZE))
 
         val tensorBuffer = buildInputTensor(image, scaledW, scaledH)
-        val shape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
 
         val candidates = ArrayList<DetectedFace>()
 
-        OnnxTensor.createTensor(env, tensorBuffer, shape).use { inputTensor ->
+        OnnxTensor.createTensor(env, tensorBuffer, inputShape).use { inputTensor ->
             session.run(mapOf(inputName to inputTensor)).use { result ->
-                val scoresByStride = HashMap<Int, FloatArray>()
-                val bboxesByStride = HashMap<Int, FloatArray>()
-                val kpsByStride = HashMap<Int, FloatArray>()
+                var foundMask = 0
 
                 for (entry in result) {
                     val tensor = entry.value as? OnnxTensor ?: continue
@@ -72,26 +82,49 @@ class ScrfdDetector(
                         else -> continue
                     }
                     val fb = tensor.floatBuffer
-                    val arr = FloatArray(fb.remaining())
-                    fb.get(arr)
-                    when (cols) {
-                        1 -> scoresByStride[stride] = arr
-                        4 -> bboxesByStride[stride] = arr
-                        10 -> kpsByStride[stride] = arr
+                    val len = fb.remaining()
+                    val targetMap = when (cols) {
+                        1 -> scoresByStride
+                        4 -> bboxesByStride
+                        10 -> kpsByStride
+                        else -> continue
+                    }
+                    var arr = targetMap[stride]
+                    if (arr == null || arr.size != len) {
+                        arr = FloatArray(len)
+                        targetMap[stride] = arr
+                    }
+                    fb.get(arr, 0, len)
+                    foundMask = foundMask or when (stride) {
+                        8 -> 1
+                        16 -> 2
+                        32 -> 4
+                        else -> 0
                     }
                 }
 
                 for (stride in STRIDES) {
+                    val bit = when (stride) {
+                        8 -> 1
+                        16 -> 2
+                        32 -> 4
+                        else -> 0
+                    }
+                    if ((foundMask and bit) == 0) continue
                     val scores = scoresByStride[stride] ?: continue
                     val bboxes = bboxesByStride[stride] ?: continue
                     val kps = kpsByStride[stride] ?: continue
                     val featW = INPUT_SIZE / stride
                     val featH = INPUT_SIZE / stride
+                    val invScale = 1f / detScale
+                    val strideF = stride.toFloat()
+                    val imgW = image.width.toFloat()
+                    val imgH = image.height.toFloat()
 
                     for (y in 0 until featH) {
-                        val cy = (y * stride).toFloat()
+                        val cy = y * strideF
                         for (x in 0 until featW) {
-                            val cx = (x * stride).toFloat()
+                            val cx = x * strideF
                             val baseCellIdx = (y * featW + x) * NUM_ANCHORS
                             for (a in 0 until NUM_ANCHORS) {
                                 val idx = baseCellIdx + a
@@ -99,17 +132,17 @@ class ScrfdDetector(
                                 if (score < scoreThreshold) continue
 
                                 val bOff = idx * 4
-                                val x1 = ((cx - bboxes[bOff] * stride) / detScale).coerceIn(0f, image.width.toFloat())
-                                val y1 = ((cy - bboxes[bOff + 1] * stride) / detScale).coerceIn(0f, image.height.toFloat())
-                                val x2 = ((cx + bboxes[bOff + 2] * stride) / detScale).coerceIn(0f, image.width.toFloat())
-                                val y2 = ((cy + bboxes[bOff + 3] * stride) / detScale).coerceIn(0f, image.height.toFloat())
+                                val x1 = ((cx - bboxes[bOff] * strideF) * invScale).coerceIn(0f, imgW)
+                                val y1 = ((cy - bboxes[bOff + 1] * strideF) * invScale).coerceIn(0f, imgH)
+                                val x2 = ((cx + bboxes[bOff + 2] * strideF) * invScale).coerceIn(0f, imgW)
+                                val y2 = ((cy + bboxes[bOff + 3] * strideF) * invScale).coerceIn(0f, imgH)
                                 if (x2 <= x1 + 2f || y2 <= y1 + 2f) continue
 
                                 val kOff = idx * 10
                                 val points = ArrayList<FacePoint>(5)
                                 for (k in 0 until 5) {
-                                    val kx = (cx + kps[kOff + k * 2] * stride) / detScale
-                                    val ky = (cy + kps[kOff + k * 2 + 1] * stride) / detScale
+                                    val kx = (cx + kps[kOff + k * 2] * strideF) * invScale
+                                    val ky = (cy + kps[kOff + k * 2 + 1] * strideF) * invScale
                                     points.add(FacePoint(kx, ky))
                                 }
 
@@ -134,33 +167,44 @@ class ScrfdDetector(
     }
 
     private fun buildInputTensor(image: RgbImageBuffer, scaledW: Int, scaledH: Int): FloatBuffer {
-        val planeSize = INPUT_SIZE * INPUT_SIZE
-        val data = FloatArray(3 * planeSize) { -127.5f / 128.0f }
+        if (scaledW != lastScaledW || scaledH != lastScaledH) {
+            Arrays.fill(inputData, PAD_VALUE)
+            lastScaledW = scaledW
+            lastScaledH = scaledH
+        }
 
         val src = image.argbPixels
         val srcW = image.width
         val srcH = image.height
         val xRatio = srcW.toFloat() / scaledW
         val yRatio = srcH.toFloat() / scaledH
+        val maxSrcX = srcW - 1
+        val maxSrcY = srcH - 1
+        val lut = NORM_LUT
+        val dst = inputData
+        val pSize = planeSize
+        val pSize2 = planeSize * 2
+
+        for (dx in 0 until scaledW) {
+            val sx = (dx * xRatio).toInt()
+            xIndexCache[dx] = if (sx > maxSrcX) maxSrcX else sx
+        }
 
         for (dy in 0 until scaledH) {
-            val sy = (dy * yRatio).toInt().coerceIn(0, srcH - 1)
+            val syRaw = (dy * yRatio).toInt()
+            val sy = if (syRaw > maxSrcY) maxSrcY else syRaw
             val srcRow = sy * srcW
             val dstRow = dy * INPUT_SIZE
             for (dx in 0 until scaledW) {
-                val sx = (dx * xRatio).toInt().coerceIn(0, srcW - 1)
-                val pixel = src[srcRow + sx]
-                val r = ((pixel ushr 16) and 0xFF)
-                val g = ((pixel ushr 8) and 0xFF)
-                val b = (pixel and 0xFF)
-
+                val pixel = src[srcRow + xIndexCache[dx]]
                 val dstIdx = dstRow + dx
-                data[dstIdx] = (r - 127.5f) / 128.0f
-                data[planeSize + dstIdx] = (g - 127.5f) / 128.0f
-                data[2 * planeSize + dstIdx] = (b - 127.5f) / 128.0f
+                dst[dstIdx] = lut[(pixel ushr 16) and 0xFF]
+                dst[pSize + dstIdx] = lut[(pixel ushr 8) and 0xFF]
+                dst[pSize2 + dstIdx] = lut[pixel and 0xFF]
             }
         }
-        return FloatBuffer.wrap(data)
+        inputBuffer.clear()
+        return inputBuffer
     }
 
     private fun applyNms(boxes: List<DetectedFace>, iouThreshold: Float): List<DetectedFace> {
@@ -204,6 +248,8 @@ class ScrfdDetector(
     companion object {
         const val INPUT_SIZE = 640
         private const val NUM_ANCHORS = 2
+        private const val PAD_VALUE = -127.5f / 128.0f
         private val STRIDES = intArrayOf(8, 16, 32)
+        private val NORM_LUT = FloatArray(256) { i -> (i - 127.5f) / 128.0f }
     }
 }

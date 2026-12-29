@@ -347,7 +347,6 @@ def _build_snn_graph_and_chinese_whispers(
     if n <= 1:
         return list(seed_labels)
 
-    emb_dim = faces[0].embedding.shape[0]
     mat = np.stack([f.embedding for f in faces], axis=0).astype(np.float32)
     k = min(top_k, n - 1)
 
@@ -754,7 +753,6 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
             active_map[pid] = _build_cluster_person(pid, named_map.get(pid, False), core_members)
     ids = [pid for pid, cp in active_map.items() if cp.centroid is not None and cp.anchors]
     if len(ids) > 1:
-        emb_dim = active_map[ids[0]].centroid.shape[0]
         centroids = np.stack([active_map[pid].centroid for pid in ids], axis=0).astype(np.float32)
         is_named_arr = np.array([active_map[pid].is_named for pid in ids], dtype=bool)
         merge_t = cfg["merge"]
@@ -811,15 +809,15 @@ def recluster_all(conn: sqlite3.Connection, strictness: str, model_version: int)
             active_map[target] = _build_cluster_person(target, named_map.get(target, False), core_combined)
 
     # Post-cluster Outlier Pruning: evict auto-assigned faces that drifted far from their cluster centroid
-    # (prevents sharp strangers like 19%-36% outliers from contaminating real people's groups).
-    prune_thresh = max(0.42, float(cfg["assign"]) + 0.04)
+    # (respects per-model calibrated strictness thresholds so Broad/AdaFace valid matches are kept).
+    prune_thresh = max(0.28, float(cfg["assign"]) + 0.04)
     _prune_cluster_outliers(
         conn=conn,
         seeded=seeded,
         core_ids=core_ids,
         blocked_map=blocked_map,
         min_sim_thresh=prune_thresh,
-        reassign_thresh=max(0.48, float(cfg["merge"]) + 0.04),
+        reassign_thresh=max(0.34, float(cfg["merge"]) + 0.04),
     )
 
     delete_empty_unnamed_persons(conn)
@@ -1017,6 +1015,7 @@ def merge_persons(
     )
 
     pulled: List[int] = []
+    pulled_states: List[dict] = []
     for pid, cfs in by_person.items():
         if pid == target_id or len(cfs) != 1:
             continue
@@ -1041,6 +1040,21 @@ def merge_persons(
             event_burst_bonus=cfg["event_burst_bonus"],
         ) == target_id:
             pulled.append(only.face_id)
+            pulled_states.append(
+                {
+                    "face_id": int(only.face_id),
+                    "person_id": int(pid),
+                    "assignment_source": 0,
+                    "person": {
+                        "person_id": int(p["person_id"]),
+                        "name": p["name"],
+                        "is_hidden": int(p["is_hidden"]),
+                        "is_pinned": int(p["is_pinned"]),
+                        "cover_face_id": p["cover_face_id"],
+                        "created_at_ms": int(p["created_at_ms"]),
+                    },
+                }
+            )
 
     if pulled:
         conn.executemany(
@@ -1049,7 +1063,7 @@ def merge_persons(
         )
     delete_empty_unnamed_persons(conn)
     conn.commit()
-    return {"merged_count": len(to_merge), "auto_pulled_count": len(pulled)}
+    return {"merged_count": len(to_merge), "auto_pulled_count": len(pulled), "pulled_states": pulled_states}
 
 
 def reject_faces_from_person(
@@ -1066,7 +1080,7 @@ def reject_faces_from_person(
 
     for fid in face_ids:
         row = conn.execute("SELECT * FROM faces WHERE face_id = ?", (fid,)).fetchone()
-        if not row:
+        if not row or int(row["model_version"]) != model_version or int(row["is_ignored"]) != 0:
             continue
         prev_states.append(
             {
@@ -1075,8 +1089,7 @@ def reject_faces_from_person(
                 "previous_source": int(row["assignment_source"]),
             }
         )
-        if int(row["model_version"]) == model_version:
-            rejected_embs.append(decode_vec(row["embedding"]))
+        rejected_embs.append(decode_vec(row["embedding"]))
         conn.execute(
             "INSERT OR IGNORE INTO negative_constraints (face_id, blocked_person_id) VALUES (?, ?)",
             (fid, rejected_person_id),
@@ -1096,11 +1109,13 @@ def reject_faces_from_person(
         for p in person_rows
         if by_person.get(int(p["person_id"])) or p["name"] is not None
     ]
+    cp_idx_by_pid: Dict[int, int] = {cp.person_id: i for i, cp in enumerate(remaining_cp)}
     blocked_map = _load_constraints(conn)
 
-    for fid in face_ids:
+    for prev in prev_states:
+        fid = prev["face_id"]
         row = conn.execute(
-            "SELECT f.*, m.is_video, m.date_taken_ms FROM faces f JOIN media_items m ON m.media_id = f.media_id WHERE f.face_id = ?",
+            "SELECT f.*, m.is_video, m.date_taken_ms, m.width AS media_width, m.height AS media_height FROM faces f JOIN media_items m ON m.media_id = f.media_id WHERE f.face_id = ?",
             (fid,),
         ).fetchone()
         if not row or int(row["model_version"]) != model_version:
@@ -1122,6 +1137,16 @@ def reject_faces_from_person(
         if match is None:
             cur = conn.execute("INSERT INTO persons (name, created_at_ms) VALUES (NULL, ?)", (now_ms(),))
             match = int(cur.lastrowid)
+            new_cf = ClusterFace(cf.face_id, cf.embedding, cf.quality_score, match, False, False, cf.media_id, cf.is_video, cf.date_taken_ms, cf.det_score, cf.bbox_ar)
+            by_person[match] = [new_cf]
+            cp_idx_by_pid[match] = len(remaining_cp)
+            remaining_cp.append(_build_cluster_person(match, False, by_person[match]))
+        else:
+            new_cf = ClusterFace(cf.face_id, cf.embedding, cf.quality_score, match, False, False, cf.media_id, cf.is_video, cf.date_taken_ms, cf.det_score, cf.bbox_ar)
+            by_person.setdefault(match, []).append(new_cf)
+            idx = cp_idx_by_pid.get(match)
+            if idx is not None:
+                remaining_cp[idx] = _build_cluster_person(match, remaining_cp[idx].is_named, by_person[match])
         conn.execute("UPDATE faces SET person_id = ?, assignment_source = 0 WHERE face_id = ?", (match, fid))
 
     similar = []

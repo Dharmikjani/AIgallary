@@ -47,7 +47,7 @@ object FaceAligner {
             numB += cdy * csx - cdx * csy
         }
 
-        if (varS < 1e-6) {
+        if (!varS.isFinite() || varS < 1e-6) {
             return cropSimpleBox(image, 0f, 0f, image.width.toFloat(), image.height.toFloat())
         }
 

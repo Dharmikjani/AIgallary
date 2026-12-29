@@ -27,8 +27,8 @@
     selectedId: null,
     selectedEdge: null,
     hoveredItem: null,
-    hoveredEdge: null,
     rafId: null,
+    _mouseupHandler: null,
     avatarImgs: new Map(),
     netPositions: null,
     api: null,
@@ -68,6 +68,10 @@
     if (vlState.rafId !== null) {
       cancelAnimationFrame(vlState.rafId);
       vlState.rafId = null;
+    }
+    if (vlState._mouseupHandler) {
+      window.removeEventListener("mouseup", vlState._mouseupHandler);
+      vlState._mouseupHandler = null;
     }
   }
 
@@ -402,11 +406,13 @@
   function buildPeopleInspectorHtml(data) {
     const esc = vlState.esc;
     const sel = vlState.selectedId ? data.nodes.find(n => n.person_id === vlState.selectedId) : null;
+    const avatarTag = (faceId, cls = "vl-insp-avatar") =>
+      faceId ? `<img src="/face/${faceId}" class="${cls}" alt="face"/>` : `<div class="${cls}" style="background:var(--border)"></div>`;
     if (sel) {
       return `
         <div class="vl-insp-card">
           <div style="display:flex;align-items:center;gap:12px">
-            <img src="/face/${sel.cover_face_id}" class="vl-insp-avatar" alt="face"/>
+            ${avatarTag(sel.cover_face_id)}
             <div style="min-width:0"><div style="font-weight:700;font-size:15px">${esc(sel.name)}</div><div class="person-count">${sel.photo_count} photos</div></div>
           </div>
           <div class="vl-kv"><span>Purity (cleanliness)</span><strong style="color:${colorForSim(sel.cohesion, 0.42, 0.80)}">${Math.round(sel.cohesion * 100)}%</strong></div>
@@ -594,7 +600,7 @@
                   </label>
                   <div class="vl-dup-top">
                     <div class="vl-dup-person" data-dup-open="${p.person_a}" title="Open ${esc(p.name_a)}">
-                      <img loading="lazy" src="/face/${p.cover_a}" alt="face"/>
+                      ${p.cover_a ? `<img loading="lazy" src="/face/${p.cover_a}" alt="face"/>` : `<div style="width:64px;height:64px;border-radius:50%;background:var(--border)"></div>`}
                       <strong>${esc(p.name_a)}</strong>
                       <span class="person-count">${p.photo_count_a} photos</span>
                     </div>
@@ -603,7 +609,7 @@
                       <div class="person-count">${p.photo_count_a + p.photo_count_b} total</div>
                     </div>
                     <div class="vl-dup-person" data-dup-open="${p.person_b}" title="Open ${esc(p.name_b)}">
-                      <img loading="lazy" src="/face/${p.cover_b}" alt="face"/>
+                      ${p.cover_b ? `<img loading="lazy" src="/face/${p.cover_b}" alt="face"/>` : `<div style="width:64px;height:64px;border-radius:50%;background:var(--border)"></div>`}
                       <strong>${esc(p.name_b)}</strong>
                       <span class="person-count">${p.photo_count_b} photos</span>
                     </div>
@@ -835,7 +841,8 @@
       if (b("vlZoomOutliersBtn")) b("vlZoomOutliersBtn").onclick = () => { vlState.personId = vlState.selectedId; vlState.galaxySub = "person"; vlState.outlierThresh = null; vlState.selectedId = null; vlState.renderApp(); };
       if (b("vlMergeNearestBtn")) b("vlMergeNearestBtn").onclick = () => vlState.safeAction(async () => {
         const sel = gData.nodes.find(n => n.person_id === vlState.selectedId); if (!sel || !sel.nearest_pid) return;
-        await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [sel.person_id], target_id: sel.nearest_pid }) });
+        const res = await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [sel.person_id], target_id: sel.nearest_pid }) });
+        vlState.lastMergeUndoable = !!res.undo_available;
         vlState.showSnackbar(`Merged into "${sel.nearest_name}"`); vlState.selectedId = null; await vlState.refreshOverview(); vlState.renderApp();
       });
       if (b("vlBlockNearestBtn")) b("vlBlockNearestBtn").onclick = () => vlState.safeAction(async () => {
@@ -845,7 +852,8 @@
       });
       if (b("vlMergeEdgeBtn")) b("vlMergeEdgeBtn").onclick = () => vlState.safeAction(async () => {
         const e = vlState.selectedEdge; if (!e) return;
-        await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [e.b], target_id: e.a }) });
+        const res = await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [e.b], target_id: e.a }) });
+        vlState.lastMergeUndoable = !!res.undo_available;
         vlState.showSnackbar("Merged both!"); vlState.selectedEdge = null; await vlState.refreshOverview(); vlState.renderApp();
       });
       if (b("vlBlockEdgeBtn")) b("vlBlockEdgeBtn").onclick = () => vlState.safeAction(async () => {
@@ -922,7 +930,9 @@
         draw();
       }
     };
-    window.addEventListener("mouseup", () => { dragging = false; dragNodeId = null; });
+    if (vlState._mouseupHandler) window.removeEventListener("mouseup", vlState._mouseupHandler);
+    vlState._mouseupHandler = () => { dragging = false; dragNodeId = null; };
+    window.addEventListener("mouseup", vlState._mouseupHandler);
     canvas.onclick = ev => {
       if (moved) return;
       const rect = canvas.getBoundingClientRect(), mx = ev.clientX - rect.left, my = ev.clientY - rect.top;

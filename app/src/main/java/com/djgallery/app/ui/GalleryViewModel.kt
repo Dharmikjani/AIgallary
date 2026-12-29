@@ -579,7 +579,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun setPersonCoverFromMedia(personId: Long, mediaStoreId: Long) {
         viewModelScope.launch {
-            val face = faceDao.getFacesForMedia(mediaStoreId).firstOrNull { it.personId == personId && !it.isIgnored }
+            val mv = settings.value.recognizerProfile.modelVersion
+            val face = faceDao.getFacesForMedia(mediaStoreId).firstOrNull {
+                it.personId == personId && !it.isIgnored && it.modelVersion == mv
+            }
             if (face != null) {
                 personDao.setCoverFace(personId, face.faceId)
                 _statusBanner.value = "Updated person cover photo"
@@ -671,8 +674,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun rejectMediaFacesFromPerson(mediaIds: Set<Long>, personId: Long) {
         viewModelScope.launch {
             val s = settings.value
+            val mv = s.recognizerProfile.modelVersion
             val facesToReject = mediaIds.flatMap { mid ->
-                faceDao.getFacesForMedia(mid).filter { it.personId == personId }.map { it.faceId }
+                faceDao.getFacesForMedia(mid)
+                    .filter { it.personId == personId && !it.isIgnored && it.modelVersion == mv }
+                    .map { it.faceId }
             }
             if (facesToReject.isNotEmpty()) {
                 val result = clustering.rejectFacesFromPerson(
@@ -729,8 +735,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun splitMediaFacesToNewPerson(mediaIds: Set<Long>, oldPersonId: Long, newName: String?) {
         viewModelScope.launch {
+            val mv = settings.value.recognizerProfile.modelVersion
             val faceIds = mediaIds.flatMap { mid ->
-                faceDao.getFacesForMedia(mid).filter { it.personId == oldPersonId }.map { it.faceId }
+                faceDao.getFacesForMedia(mid)
+                    .filter { it.personId == oldPersonId && !it.isIgnored && it.modelVersion == mv }
+                    .map { it.faceId }
             }
             if (faceIds.isNotEmpty()) {
                 clustering.splitFacesToNewPerson(faceIds, oldPersonId, newName)
@@ -819,8 +828,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun ignoreMediaFacesFromPerson(mediaIds: Set<Long>, personId: Long) {
         viewModelScope.launch {
+            val mv = settings.value.recognizerProfile.modelVersion
             val faceIds = mediaIds.flatMap { mid ->
-                faceDao.getFacesForMedia(mid).filter { it.personId == personId }.map { it.faceId }
+                faceDao.getFacesForMedia(mid)
+                    .filter { it.personId == personId && !it.isIgnored && it.modelVersion == mv }
+                    .map { it.faceId }
             }
             for (fid in faceIds) {
                 clustering.ignoreFace(fid)
@@ -881,9 +893,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
-
-    fun requestWritePermission(items: List<MediaEntity>): PendingIntent? =
-        mediaRepo.buildWritePermissionIntent(items)
 
     fun renameMediaFile(item: MediaEntity, newBaseName: String) {
         viewModelScope.launch {

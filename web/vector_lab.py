@@ -10,22 +10,94 @@ from db import decode_vec
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {}
+_EMB_CACHE: dict[str, Any] = {"key": None, "mat": None, "row_by_fid": {}, "dim": 512}
 
 
-def invalidate_vector_lab_cache() -> None:
+def invalidate_vector_lab_cache(clear_embeddings: bool = False) -> None:
     with _CACHE_LOCK:
         _CACHE.clear()
+        if clear_embeddings:
+            _EMB_CACHE.update({"key": None, "mat": None, "row_by_fid": {}, "dim": 512})
+
+
+def _get_shared_embeddings(conn: sqlite3.Connection, model_ver: int) -> tuple[np.ndarray, dict[int, int], int]:
+    """
+    Shared L2-normalized embedding matrix cached across all Vector Lab views.
+    Keyed solely by immutable face table signature (model_version, active_count, max_face_id)
+    so renames, pins, hides, covers, merges, splits, and tab switches NEVER re-decode SQLite BLOBs.
+    """
+    sig_row = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(face_id), 0) FROM faces WHERE model_version = ? AND is_ignored = 0",
+        (model_ver,),
+    ).fetchone()
+    emb_key = (int(model_ver), int(sig_row[0]), int(sig_row[1]))
+    with _CACHE_LOCK:
+        if _EMB_CACHE["key"] == emb_key and _EMB_CACHE["mat"] is not None:
+            return _EMB_CACHE["mat"], _EMB_CACHE["row_by_fid"], int(_EMB_CACHE["dim"])
+
+    rows = conn.execute(
+        "SELECT face_id, embedding FROM faces WHERE model_version = ? AND is_ignored = 0 ORDER BY face_id",
+        (model_ver,),
+    ).fetchall()
+    fids: list[int] = []
+    vecs: list[np.ndarray] = []
+    dim = 512
+    for r in rows:
+        blob = r["embedding"]
+        if not blob or (len(blob) % 4) != 0:
+            continue
+        v = decode_vec(blob)
+        if v.size == 0:
+            continue
+        if not vecs:
+            dim = int(v.size)
+        elif int(v.size) != dim:
+            continue
+        fids.append(int(r["face_id"]))
+        vecs.append(v)
+
+    if not vecs:
+        mat = np.zeros((0, dim), dtype=np.float32)
+        row_by_fid: dict[int, int] = {}
+    else:
+        mat = _l2_normalize_rows(np.vstack(vecs).astype(np.float32, copy=False))
+        row_by_fid = {fid: i for i, fid in enumerate(fids)}
+
+    with _CACHE_LOCK:
+        _EMB_CACHE["key"] = emb_key
+        _EMB_CACHE["mat"] = mat
+        _EMB_CACHE["row_by_fid"] = row_by_fid
+        _EMB_CACHE["dim"] = dim
+    return mat, row_by_fid, dim
 
 
 def _db_sig(conn: sqlite3.Connection, model_ver: int) -> tuple:
-    fc = conn.execute(
-        "SELECT COUNT(*) FROM faces WHERE model_version = ? AND is_ignored = 0",
+    frow = conn.execute(
+        """
+        SELECT COUNT(*), COALESCE(SUM(COALESCE(person_id, 0)), 0), COALESCE(SUM(assignment_source), 0)
+        FROM faces WHERE model_version = ? AND is_ignored = 0
+        """,
         (model_ver,),
-    ).fetchone()[0]
-    pc = conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0]
-    named = conn.execute("SELECT COUNT(*) FROM persons WHERE name IS NOT NULL").fetchone()[0]
+    ).fetchone()
+    prow = conn.execute(
+        """
+        SELECT COUNT(*), COALESCE(SUM(is_hidden), 0), COALESCE(SUM(is_pinned), 0),
+               COALESCE(SUM(COALESCE(cover_face_id, 0)), 0)
+        FROM persons
+        """
+    ).fetchone()
+    named_sig = tuple(
+        (int(r[0]), str(r[1]))
+        for r in conn.execute("SELECT person_id, name FROM persons WHERE name IS NOT NULL ORDER BY person_id").fetchall()
+    )
     rej = conn.execute("SELECT COUNT(*) FROM cluster_rejections").fetchone()[0]
-    return (model_ver, int(fc), int(pc), int(named), int(rej))
+    return (
+        model_ver,
+        int(frow[0]), int(frow[1]), int(frow[2]),
+        int(prow[0]), int(prow[1]), int(prow[2]), int(prow[3]),
+        hash(named_sig),
+        int(rej),
+    )
 
 
 def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
@@ -158,28 +230,31 @@ def get_people_galaxy(
     pid_set = set(pids)
     pid_to_idx = {pid: i for i, pid in enumerate(pids)}
 
-    # Load embeddings for selected persons in one clean query (chunked safely for SQLite variable limits)
-    vecs_by_pid: dict[int, list[np.ndarray]] = {pid: [] for pid in pids}
+    # Reuse shared in-memory normalized embedding matrix (metadata-only SQLite read!)
+    emb_mat, row_by_fid, emb_dim = _get_shared_embeddings(conn, model_ver)
+    idx_by_pid: dict[int, list[int]] = {pid: [] for pid in pids}
     for start in range(0, len(pids), 400):
         chunk = pids[start : start + 400]
         ph = ",".join("?" for _ in chunk)
         frows = conn.execute(
-            f"SELECT person_id, embedding FROM faces WHERE model_version = ? AND is_ignored = 0 AND person_id IN ({ph})",
+            f"SELECT face_id, person_id FROM faces WHERE model_version = ? AND is_ignored = 0 AND person_id IN ({ph})",
             [model_ver, *chunk],
         ).fetchall()
         for fr in frows:
-            vecs_by_pid[int(fr["person_id"])].append(decode_vec(fr["embedding"]))
+            ri = row_by_fid.get(int(fr["face_id"]))
+            if ri is not None:
+                idx_by_pid[int(fr["person_id"])].append(ri)
 
-    centroids = np.zeros((len(pids), 512), dtype=np.float32)
+    centroids = np.zeros((len(pids), emb_dim), dtype=np.float32)
     cohesions: list[float] = []
     min_sims: list[float] = []
     for i, pid in enumerate(pids):
-        vl = vecs_by_pid.get(pid)
-        if not vl:
+        idxs = idx_by_pid.get(pid)
+        if not idxs:
             cohesions.append(0.0)
             min_sims.append(0.0)
             continue
-        mat = _l2_normalize_rows(np.vstack(vl))
+        mat = emb_mat[idxs]
         c = _l2_normalize_vec(mat.mean(axis=0))
         centroids[i] = c
         sims = mat @ c
@@ -316,16 +391,19 @@ def get_person_outliers(
     if not prow:
         raise KeyError(f"Person {person_id} not found")
 
+    # Fetch metadata only; slice vectors directly from shared embedding cache
+    emb_mat, row_by_fid, _ = _get_shared_embeddings(conn, model_ver)
     rows = conn.execute(
         """
         SELECT f.face_id, f.media_id, f.det_score, f.quality_score, f.assignment_source,
-               f.embedding, m.file_name, m.is_video, m.date_taken_ms
+               m.file_name, m.is_video, m.date_taken_ms
         FROM faces f
         INNER JOIN media_items m ON m.media_id = f.media_id
         WHERE f.person_id = ? AND f.is_ignored = 0 AND f.model_version = ?
         """,
         (person_id, model_ver),
     ).fetchall()
+    rows = [r for r in rows if int(r["face_id"]) in row_by_fid]
 
     if not rows:
         return {
@@ -357,7 +435,7 @@ def get_person_outliers(
             mid = int(r["media_id"])
             media_counts[mid] = media_counts.get(mid, 0) + 1
 
-    mat = _l2_normalize_rows(np.vstack([decode_vec(r["embedding"]) for r in rows]))
+    mat = emb_mat[[row_by_fid[int(r["face_id"])] for r in rows]]
     centroid = _l2_normalize_vec(mat.mean(axis=0))
     sims = mat @ centroid
 
@@ -472,10 +550,11 @@ def get_threshold_histogram(
     th = get_model_thresholds(model_ver, strictness)
     m_cfg = MODEL_THRESHOLDS.get(model_ver, MODEL_THRESHOLDS[3])
 
-    # Load all assigned non-ignored faces for active model_ver
+    # Fetch metadata only; reuse shared L2-normalized embedding matrix
+    emb_mat, row_by_fid, _ = _get_shared_embeddings(conn, model_ver)
     rows = conn.execute(
         """
-        SELECT f.person_id, f.media_id, f.embedding, m.is_video
+        SELECT f.face_id, f.person_id, f.media_id, m.is_video
         FROM faces f
         INNER JOIN media_items m ON m.media_id = f.media_id
         WHERE f.model_version = ? AND f.is_ignored = 0 AND f.person_id IS NOT NULL
@@ -486,9 +565,12 @@ def get_threshold_histogram(
     vecs_by_pid: dict[int, list[np.ndarray]] = {}
     same_photo_groups: dict[tuple[int, int], list[np.ndarray]] = {}
     for r in rows:
+        ri = row_by_fid.get(int(r["face_id"]))
+        if ri is None:
+            continue
         pid = int(r["person_id"])
         mid = int(r["media_id"])
-        v = _l2_normalize_vec(decode_vec(r["embedding"]))
+        v = emb_mat[ri]
         vecs_by_pid.setdefault(pid, []).append(v)
         if not bool(r["is_video"]):
             same_photo_groups.setdefault((mid, pid), []).append(v)
@@ -659,15 +741,16 @@ def get_duplicate_cluster_pairs(
     meta_by_id = {int(r["person_id"]): r for r in meta}
     pid_set = set(pids)
 
-    # Load faces (embedding + media_id + is_video + file_name) for selected clusters
-    vecs_by_pid: dict[int, list[np.ndarray]] = {pid: [] for pid in pids}
+    # Fetch metadata only; reuse shared L2-normalized embedding matrix
+    emb_mat, row_by_fid, emb_dim = _get_shared_embeddings(conn, model_ver)
+    idx_by_pid: dict[int, list[int]] = {pid: [] for pid in pids}
     still_media_by_pid: dict[int, dict[int, list[tuple[str, np.ndarray]]]] = {pid: {} for pid in pids}
     for start in range(0, len(pids), 350):
         chunk = pids[start : start + 350]
         ph = ",".join("?" for _ in chunk)
         rows = conn.execute(
             f"""
-            SELECT f.person_id, f.media_id, f.embedding, m.is_video, m.file_name
+            SELECT f.face_id, f.person_id, f.media_id, m.is_video, m.file_name
             FROM faces f
             INNER JOIN media_items m ON m.media_id = f.media_id
             WHERE f.model_version = ? AND f.is_ignored = 0 AND f.person_id IN ({ph})
@@ -675,18 +758,20 @@ def get_duplicate_cluster_pairs(
             [model_ver, *chunk],
         ).fetchall()
         for r in rows:
+            ri = row_by_fid.get(int(r["face_id"]))
+            if ri is None:
+                continue
             pid = int(r["person_id"])
-            v = _l2_normalize_vec(decode_vec(r["embedding"]))
-            vecs_by_pid[pid].append(v)
+            idx_by_pid[pid].append(ri)
             if not bool(r["is_video"]):
                 mid = int(r["media_id"])
-                still_media_by_pid[pid].setdefault(mid, []).append((r["file_name"], v))
+                still_media_by_pid[pid].setdefault(mid, []).append((r["file_name"], emb_mat[ri]))
 
-    centroids = np.zeros((len(pids), 512), dtype=np.float32)
+    centroids = np.zeros((len(pids), emb_dim), dtype=np.float32)
     for i, pid in enumerate(pids):
-        vl = vecs_by_pid[pid]
-        if vl:
-            centroids[i] = _l2_normalize_vec(np.vstack(vl).mean(axis=0))
+        idxs = idx_by_pid[pid]
+        if idxs:
+            centroids[i] = _l2_normalize_vec(emb_mat[idxs].mean(axis=0))
 
     sim_mat = centroids @ centroids.T
     np.fill_diagonal(sim_mat, -2.0)
