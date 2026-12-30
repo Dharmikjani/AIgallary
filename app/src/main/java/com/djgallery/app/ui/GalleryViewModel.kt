@@ -21,6 +21,8 @@ import com.djgallery.app.ai.RejectionUndoSnapshot
 import com.djgallery.app.ai.SamePhotoDuplicateItem
 import com.djgallery.app.ai.ScanMetrics
 import com.djgallery.app.ai.SmartPairSuggestion
+import com.djgallery.app.ai.UniverseEngine
+import com.djgallery.app.ai.UniverseSnapshot
 import com.djgallery.app.data.local.AlbumSummaryRow
 import com.djgallery.app.data.local.FaceEntity
 import com.djgallery.app.data.local.FaceWithPersonRow
@@ -998,6 +1000,39 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun cancelDuplicateScan() {
         cleanupJob?.cancel()
         _cleanupScanning.value = false
+    }
+
+    @Volatile
+    private var cachedUniverseSnapshot: UniverseSnapshot? = null
+
+    /**
+     * Loads and caches normalized 512-D embeddings across Universe mode switches so switching
+     * between Face Cosmos / Raw PCA / Raw Axes / Radar / Photo Cosmos never re-decodes Room BLOBs.
+     */
+    suspend fun loadUniverseSnapshot(forceRefresh: Boolean = false): UniverseSnapshot {
+        val modelVersion = settings.value.recognizerProfile.modelVersion
+        val existing = cachedUniverseSnapshot
+        val faces = faceDao.getAllActiveFaces()
+        val maxFid = faces.asSequence().filter { it.modelVersion == modelVersion && !it.isIgnored }.maxOfOrNull { it.faceId } ?: 0L
+        val activeCnt = faces.count { it.modelVersion == modelVersion && !it.isIgnored && it.embedding != null }
+        if (!forceRefresh && existing != null &&
+            existing.modelVersion == modelVersion &&
+            existing.faceCount == activeCnt &&
+            existing.maxFaceId == maxFid
+        ) {
+            return existing.copy(
+                personsById = personDao.getAllPersons().associateBy { it.personId },
+                mediaById = mediaDao.getAllSnapshot().filterNot { it.isTrashed }.associateBy { it.mediaStoreId }
+            )
+        }
+        val built = UniverseEngine.buildSnapshot(
+            faces = faces,
+            persons = personDao.getAllPersons(),
+            mediaList = mediaDao.getAllSnapshot(),
+            modelVersion = modelVersion
+        )
+        cachedUniverseSnapshot = built
+        return built
     }
 
     fun buildShareIntent(items: List<MediaEntity>): Intent {

@@ -272,6 +272,7 @@ const state = {
     async function render(preserveScroll = false) {
       const mySeq = ++state.renderSeq;
       if (state.tab !== "vectorlab" && window.DJVectorLab && window.DJVectorLab.stop) window.DJVectorLab.stop();
+      if (state.tab !== "photouniverse" && window.DJPhotoUniverse && window.DJPhotoUniverse.stop) window.DJPhotoUniverse.stop();
       document.documentElement.style.setProperty("--cols", state.cols);
       document.querySelectorAll(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.tab === state.tab));
       updateMergeBar();
@@ -282,7 +283,8 @@ const state = {
           people: ["Loading people...", "Reading face clusters from local database."],
           albums: ["Loading albums...", "Preparing folder summaries."],
           cleanup: ["Scanning for near-duplicates...", "Comparing 64-bit dHash fingerprints across indexed photos (may take a moment while a scan is running)."],
-          vectorlab: ["Computing 512-D projection...", "Running offline NumPy PCA & similarity analysis."],
+          vectorlab: ["Mapping 3D Face Universe...", "Computing offline 512-D k-NN manifold & social gravity."],
+          photouniverse: ["Building 3D Photo Universe...", "Computing exact multi-face 512-D distances across all faces in each photo."],
           settings: ["Loading settings...", "Reading engine configuration."],
         };
         const [lt, ls] = loadingLabels[state.tab] || ["Loading...", ""];
@@ -994,27 +996,70 @@ const state = {
         });
       }
 
-      else if (state.tab === "vectorlab" && window.DJVectorLab) {
-        await window.DJVectorLab.render(root, mySeq, () => mySeq === state.renderSeq, {
-          api,
-          esc,
-          showSnackbar,
-          safeAction,
-          refreshOverview,
-          getOverview: () => state.overview,
-          renderApp: () => render(),
-          openPerson: pid => {
-            saveScrollPosition();
-            state.activePersonId = pid;
-            state.tab = "people";
-            pushNavState();
-            render();
-          },
-          openMediaById: f => {
-            const dateLabel = f.date_taken_ms ? new Date(f.date_taken_ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
-            openViewer([{ media_id: f.media_id, file_name: f.file_name || "", date_label: dateLabel, album_name: "", path: "", is_video: f.is_video ? 1 : 0 }], f.media_id);
-          },
-        });
+      else if (state.tab === "vectorlab") {
+        if (!window.DJVectorLab || typeof window.DJVectorLab.render !== "function") {
+          showTabError(root, "Face Universe script failed to load", "Press Ctrl+Shift+R to hard refresh the browser.");
+          return;
+        }
+        try {
+          await window.DJVectorLab.render(root, mySeq, () => mySeq === state.renderSeq, {
+            api,
+            esc,
+            showSnackbar,
+            safeAction,
+            refreshOverview,
+            getOverview: () => state.overview,
+            renderApp: () => render(),
+            openPerson: pid => {
+              saveScrollPosition();
+              state.activePersonId = pid;
+              state.tab = "people";
+              pushNavState();
+              render();
+            },
+            openMediaById: f => {
+              const dateLabel = f.date_taken_ms ? new Date(f.date_taken_ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
+              openViewer([{ media_id: f.media_id, file_name: f.file_name || "", date_label: dateLabel, album_name: "", path: "", is_video: f.is_video ? 1 : 0 }], f.media_id);
+            },
+          });
+        } catch (err) {
+          console.error("Face Universe render error:", err);
+          if (mySeq === state.renderSeq) {
+            showTabError(root, "Face Universe error", (err && err.message) ? err.message : String(err));
+          }
+        }
+      }
+
+      else if (state.tab === "photouniverse") {
+        if (!window.DJPhotoUniverse || typeof window.DJPhotoUniverse.render !== "function") {
+          showTabError(root, "Photo Universe script failed to load", "Press Ctrl+Shift+R to hard refresh the browser.");
+          return;
+        }
+        try {
+          await window.DJPhotoUniverse.render(root, mySeq, () => mySeq === state.renderSeq, {
+            api,
+            esc,
+            showSnackbar,
+            safeAction,
+            renderApp: () => render(),
+            openPerson: pid => {
+              saveScrollPosition();
+              state.activePersonId = pid;
+              state.tab = "people";
+              pushNavState();
+              render();
+            },
+            openMediaById: f => {
+              const dateLabel = f.date_taken_ms ? new Date(f.date_taken_ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
+              openViewer([{ media_id: f.media_id, file_name: f.file_name || "", date_label: dateLabel, album_name: f.album_name || "", path: "", is_video: f.is_video ? 1 : 0 }], f.media_id);
+            },
+          });
+        } catch (err) {
+          console.error("Photo Universe render error:", err);
+          if (mySeq === state.renderSeq) {
+            showTabError(root, "Photo Universe error", (err && err.message) ? err.message : String(err));
+          }
+        }
       }
     }
 

@@ -23,10 +23,19 @@ from ai_engine import FaceEngine, load_image_bgr
 from cleanup import compute_dhash, compute_sharpness, group_near_duplicates
 from vector_lab import (
     get_duplicate_cluster_pairs,
+    get_face_metric_radar,
+    get_face_universe,
     get_people_galaxy,
     get_person_outliers,
+    get_raw_faces_space,
     get_threshold_histogram,
+    get_universe_island,
     invalidate_vector_lab_cache,
+)
+from photo_universe import (
+    compare_two_photos,
+    get_photo_cosmos,
+    get_photo_metric_radar,
 )
 from clusterer import (
     IncrementalClusterCache,
@@ -104,7 +113,10 @@ async def localhost_csrf_guard(request: Request, call_next):
             ohost = (parsed.hostname or "").lower()
             if parsed.scheme not in ("http", "https") or ohost not in {"127.0.0.1", "localhost", "::1"}:
                 return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path.startswith("/static/") or request.url.path == "/":
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 engine = FaceEngine()
 
@@ -2132,6 +2144,168 @@ def api_vector_lab_duplicates(
             min_sim=min_sim,
             limit=limit,
         )
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/universe")
+def api_vector_lab_universe(
+    min_photos: int = Query(default=2, ge=1, le=500),
+    max_people: int = Query(default=260, ge=12, le=550),
+    layout: str = Query(default="umap"),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_face_universe(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            min_photos=min_photos,
+            max_people=max_people,
+            layout=layout,
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/universe/island/{person_id}")
+def api_vector_lab_universe_island(
+    person_id: int,
+    max_faces: int = Query(default=240, ge=20, le=500),
+    neighbor_faces: int = Query(default=36, ge=0, le=64),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_universe_island(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            person_id=person_id,
+            max_faces=max_faces,
+            neighbor_faces=neighbor_faces,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Person not found")
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/raw-faces")
+def api_vector_lab_raw_faces(
+    mode: str = Query(default="raw_pca"),
+    max_faces: int = Query(default=750, ge=50, le=2000),
+    dim_x: int = Query(default=0, ge=0, le=2048),
+    dim_y: int = Query(default=1, ge=0, le=2048),
+    dim_z: int = Query(default=2, ge=0, le=2048),
+    person_id: Optional[int] = Query(default=None),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_raw_faces_space(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            mode=mode,
+            max_faces=max_faces,
+            dim_x=dim_x,
+            dim_y=dim_y,
+            dim_z=dim_z,
+            person_id=person_id,
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/vector-lab/face-radar/{face_id}")
+def api_vector_lab_face_radar(
+    face_id: int,
+    limit: int = Query(default=140, ge=24, le=280),
+    include_far: bool = Query(default=False),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_face_metric_radar(
+            conn,
+            model_ver=model_ver,
+            strictness=s["strictness"],
+            face_id=face_id,
+            limit=limit,
+            include_far=include_far,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Face not found")
+    finally:
+        conn.close()
+
+
+@app.get("/api/photo-universe/cosmos")
+def api_photo_universe_cosmos(
+    max_photos: int = Query(default=240, ge=40, le=420),
+    group_filter: str = Query(default="all"),
+    album: str = Query(default=""),
+    layout: str = Query(default="umap"),
+    year_from: Optional[int] = Query(default=None),
+    year_to: Optional[int] = Query(default=None),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_photo_cosmos(
+            conn,
+            model_ver=model_ver,
+            max_photos=max_photos,
+            group_filter=group_filter,
+            album=album,
+            layout=layout,
+            year_from=year_from,
+            year_to=year_to,
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/photo-universe/radar/{media_id}")
+def api_photo_universe_radar(
+    media_id: int,
+    limit: int = Query(default=120, ge=20, le=220),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return get_photo_metric_radar(
+            conn,
+            model_ver=model_ver,
+            media_id=media_id,
+            limit=limit,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Photo has no indexed faces")
+    finally:
+        conn.close()
+
+
+@app.get("/api/photo-universe/compare")
+def api_photo_universe_compare(
+    media_a: int = Query(...),
+    media_b: int = Query(...),
+):
+    conn = connect()
+    try:
+        s = get_settings(conn)
+        model_ver = active_model_version(s["recognizer_profile"])
+        return compare_two_photos(conn, model_ver=model_ver, media_a=media_a, media_b=media_b)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     finally:
         conn.close()
 

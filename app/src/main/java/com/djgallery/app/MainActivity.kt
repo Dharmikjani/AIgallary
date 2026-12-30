@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -63,6 +64,7 @@ import com.djgallery.app.ui.screens.PicturesScreen
 import com.djgallery.app.ui.screens.SearchScreen
 import com.djgallery.app.ui.screens.SettingsBottomSheet
 import com.djgallery.app.ui.screens.SmartCleanupScreen
+import com.djgallery.app.ui.screens.UniverseScreen
 import com.djgallery.app.ui.screens.ViewerScreen
 import com.djgallery.app.ui.theme.DJGalleryTheme
 
@@ -84,7 +86,8 @@ class MainActivity : ComponentActivity() {
 private enum class MainTab(val label: String) {
     PICTURES("Pictures"),
     ALBUMS("Albums"),
-    PEOPLE("People")
+    PEOPLE("People"),
+    UNIVERSE("Universe")
 }
 
 private sealed interface AppOverlayRoute {
@@ -110,6 +113,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
     val context = LocalContext.current
     var permissionState by remember { mutableStateOf(checkMediaAccess(context)) }
     var activeTab by remember { mutableStateOf(MainTab.PICTURES) }
+    var universeFullscreen by remember { mutableStateOf(false) }
     var backStack by remember { mutableStateOf<List<AppOverlayRoute>>(emptyList()) }
     var showSettings by remember { mutableStateOf(false) }
     var pendingCopyItems by remember { mutableStateOf<List<MediaEntity>?>(null) }
@@ -234,8 +238,9 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
     val cleanupProgress by viewModel.cleanupProgress.collectAsStateWithLifecycle()
 
     val currentOverlay = backStack.lastOrNull()
-    BackHandler(enabled = currentOverlay != null || selectedMediaIds.isNotEmpty()) {
+    BackHandler(enabled = currentOverlay != null || selectedMediaIds.isNotEmpty() || universeFullscreen) {
         when {
+            universeFullscreen -> universeFullscreen = false
             selectedMediaIds.isNotEmpty() -> viewModel.clearMediaSelection()
             currentOverlay != null -> backStack = backStack.dropLast(1)
         }
@@ -251,12 +256,13 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (currentOverlay == null) {
+            if (currentOverlay == null && !(activeTab == MainTab.UNIVERSE && universeFullscreen)) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                     NavigationBarItem(
                         selected = activeTab == MainTab.PICTURES,
                         onClick = {
                             viewModel.clearMediaSelection()
+                            universeFullscreen = false
                             activeTab = MainTab.PICTURES
                         },
                         icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = "Pictures") },
@@ -266,6 +272,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                         selected = activeTab == MainTab.ALBUMS,
                         onClick = {
                             viewModel.clearMediaSelection()
+                            universeFullscreen = false
                             activeTab = MainTab.ALBUMS
                         },
                         icon = { Icon(Icons.Filled.Collections, contentDescription = "Albums") },
@@ -275,10 +282,20 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                         selected = activeTab == MainTab.PEOPLE,
                         onClick = {
                             viewModel.clearMediaSelection()
+                            universeFullscreen = false
                             activeTab = MainTab.PEOPLE
                         },
                         icon = { Icon(Icons.Filled.Face, contentDescription = "People") },
                         label = { Text("People") }
+                    )
+                    NavigationBarItem(
+                        selected = activeTab == MainTab.UNIVERSE,
+                        onClick = {
+                            viewModel.clearMediaSelection()
+                            activeTab = MainTab.UNIVERSE
+                        },
+                        icon = { Icon(Icons.Filled.AutoAwesome, contentDescription = "Universe") },
+                        label = { Text("Universe") }
                     )
                 }
             }
@@ -287,7 +304,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = if (currentOverlay == null) innerPadding.calculateBottomPadding() else 0.dp)
+                .padding(bottom = if (currentOverlay == null && !(activeTab == MainTab.UNIVERSE && universeFullscreen)) innerPadding.calculateBottomPadding() else 0.dp)
         ) {
             AnimatedContent(
                 targetState = currentOverlay,
@@ -452,6 +469,23 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onOpenDuplicates = { viewModel.refreshDuplicateClusterPairs() },
                                     onBulkPairAction = viewModel::bulkPairAction,
                                     onUndoLastMerge = viewModel::undoLastMerge
+                                )
+                            }
+
+                            MainTab.UNIVERSE -> {
+                                UniverseScreen(
+                                    viewModel = viewModel,
+                                    isFullscreen = universeFullscreen,
+                                    onToggleFullscreen = { universeFullscreen = !universeFullscreen },
+                                    onOpenPerson = { pid ->
+                                        universeFullscreen = false
+                                        viewModel.clearMediaSelection()
+                                        backStack = backStack + AppOverlayRoute.Person(pid)
+                                    },
+                                    onOpenMedia = { item ->
+                                        universeFullscreen = false
+                                        backStack = backStack + AppOverlayRoute.Viewer(allMedia, item.mediaStoreId)
+                                    }
                                 )
                             }
                         }
