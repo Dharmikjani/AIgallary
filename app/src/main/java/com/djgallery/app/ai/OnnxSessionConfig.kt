@@ -8,7 +8,8 @@ import java.io.File
  * Configures ONNX Runtime sessions for mobile big.LITTLE CPUs (e.g. Galaxy M14 5G Exynos 1330):
  * - Auto-detects performance (big) core count so threads do not stall on slow efficiency cores.
  * - Disables busy-wait thread spinning to cut thermal throttling during long gallery scans.
- * - Uses XNNPACK EP on Android when supported, with safe fallback to standard CPU EP.
+ * - Uses the standard CPU EP (XNNPACK EP in ORT 1.20.0 can abort natively with SIGABRT inside
+ *   `createSession` on SCRFD models, which Kotlin/Java try-catch cannot intercept).
  */
 object OnnxSessionConfig {
     private val isAndroid: Boolean by lazy {
@@ -52,7 +53,7 @@ object OnnxSessionConfig {
         }
     }
 
-    private fun buildOptions(useXnnpack: Boolean): OrtSession.SessionOptions {
+    fun cpuOptions(): OrtSession.SessionOptions {
         val threads = optimalThreads
         return OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
@@ -65,38 +66,16 @@ object OnnxSessionConfig {
                 addConfigEntry("session.intra_op.allow_spinning", "0")
             } catch (_: Throwable) {
             }
-            if (useXnnpack) {
-                addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-            }
         }
     }
 
-    fun cpuOptions(): OrtSession.SessionOptions = buildOptions(useXnnpack = false)
-
     fun createSession(env: OrtEnvironment, modelPath: String): OrtSession {
-        if (isAndroid) {
-            try {
-                return buildOptions(useXnnpack = true).use { opts ->
-                    env.createSession(modelPath, opts)
-                }
-            } catch (_: Throwable) {
-                // Fall back to standard CPU EP if XNNPACK is unavailable or rejects an op
-            }
-        }
         return cpuOptions().use { opts ->
             env.createSession(modelPath, opts)
         }
     }
 
     fun createSession(env: OrtEnvironment, modelBytes: ByteArray): OrtSession {
-        if (isAndroid) {
-            try {
-                return buildOptions(useXnnpack = true).use { opts ->
-                    env.createSession(modelBytes, opts)
-                }
-            } catch (_: Throwable) {
-            }
-        }
         return cpuOptions().use { opts ->
             env.createSession(modelBytes, opts)
         }
