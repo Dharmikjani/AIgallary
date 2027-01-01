@@ -852,6 +852,37 @@ private fun OfflineAiStatusCard(
                 )
             }
 
+            // Live scan diagnostics strip (active model, real battery temp, clutter/dup savings)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val profileLabel = buildString {
+                    append(if (settings.scanSpeedMode == ScanSpeedMode.BALANCED) "2.5G" else "10G")
+                    append(" • ")
+                    append(if (settings.recognizerProfile == RecognizerProfile.FAST_MBF) "Fast MBF" else "AdaFace")
+                    append(" (v${settings.recognizerProfile.modelVersion})")
+                    if (settings.enableSmartZoom) append(" • Zoom")
+                }
+                StatPill(text = profileLabel)
+
+                if (isRunning && scanMetrics.batteryTempC != null) {
+                    val tempC = scanMetrics.batteryTempC
+                    val isWarm = tempC >= 42f
+                    StatPill(
+                        text = String.format(Locale.US, "Battery %.1f°C / 45°C", tempC),
+                        isAlert = isWarm
+                    )
+                }
+                if (isRunning && scanMetrics.skippedClutterCount > 0) {
+                    StatPill(text = "${scanMetrics.skippedClutterCount} clutter skipped")
+                }
+                if (isRunning && scanMetrics.exactDupsClonedCount > 0) {
+                    StatPill(text = "${scanMetrics.exactDupsClonedCount} dups reused")
+                }
+            }
+
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -894,7 +925,7 @@ private fun OfflineAiStatusCard(
                 FilterChip(
                     selected = settings.enableFlipTta,
                     onClick = { onFlipTtaChange(!settings.enableFlipTta) },
-                    label = { Text("Flip TTA") }
+                    label = { Text("Mirror Check") }
                 )
                 FilterChip(
                     selected = settings.includeVideosInFaceScan,
@@ -962,6 +993,33 @@ private fun OfflineAiStatusCard(
     }
 }
 
+@Composable
+private fun StatPill(
+    text: String,
+    isAlert: Boolean = false
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (isAlert) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+        }
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = if (isAlert) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScanSetupDialog(
@@ -1010,15 +1068,15 @@ private fun ScanSetupDialog(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (profile == RecognizerProfile.FAST_MBF) "Fast — w600k_mbf (v3)" else "Extreme — AdaFace IR-101 (v2)",
+                                    text = if (profile == RecognizerProfile.FAST_MBF) "Fast — w600k_mbf (v3)" else "Max Accuracy — AdaFace (v2)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
                                     text = if (profile == RecognizerProfile.FAST_MBF)
-                                        "RGB • ~34× faster embedding, great everyday accuracy"
+                                        "Recommended • Much faster on phone, strong everyday accuracy"
                                     else
-                                        "BGR • Max accuracy for tough angles/lighting, much slower",
+                                        "Very slow • Best for dark, blurry & tough side angles",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1038,15 +1096,24 @@ private fun ScanSetupDialog(
                         FilterChip(
                             selected = selectedDetector == mode,
                             onClick = { selectedDetector = mode },
-                            label = { Text(if (mode == ScanSpeedMode.EXTREME) "SCRFD-10G" else "SCRFD-2.5G") }
+                            label = { Text(if (mode == ScanSpeedMode.EXTREME) "Max Finder (10G)" else "Fast Finder (2.5G)") }
                         )
                     }
                     FilterChip(
                         selected = flipTta,
                         onClick = { flipTta = !flipTta },
-                        label = { Text("Flip TTA") }
+                        label = { Text("Mirror Check") }
                     )
                 }
+                Text(
+                    text = if (selectedRecognizer == RecognizerProfile.FAST_MBF) {
+                        "Mirror Check improves side/dim faces (smart-skips clear front shots on Fast Matcher)."
+                    } else {
+                        "Mirror Check doubles work on AdaFace for maximum accuracy."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

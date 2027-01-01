@@ -34,14 +34,14 @@ enum class ScanSpeedMode(
     val description: String
 ) {
     EXTREME(
-        label = "Extreme",
+        label = "Max (10G)",
         modelAsset = "models/det_10g.onnx",
-        description = "SCRFD-10G detector: max recall on small/side faces"
+        description = "SCRFD-10G: slower, finds smaller & side faces"
     ),
     BALANCED(
-        label = "Balanced",
+        label = "Fast (2.5G)",
         modelAsset = "models/scrfd_2.5g_bnkps.onnx",
-        description = "SCRFD-2.5G detector: faster detection"
+        description = "SCRFD-2.5G: faster everyday face finding"
     );
 
     companion object {
@@ -58,18 +58,18 @@ enum class RecognizerProfile(
     val description: String
 ) {
     EXTREME_ADAFACE(
-        label = "Extreme (AdaFace IR-101)",
+        label = "Max Accuracy (AdaFace)",
         modelAsset = "models/adaface_ir_101.onnx",
         useBgr = true,
         modelVersion = 2,
-        description = "AdaFace IR-101 (BGR, max accuracy)"
+        description = "AdaFace IR-101 • Best accuracy, slow on phone"
     ),
     FAST_MBF(
         label = "Fast (w600k_mbf)",
         modelAsset = "models/w600k_mbf.onnx",
         useBgr = false,
         modelVersion = 3,
-        description = "w600k_mbf (RGB, much faster embedding)"
+        description = "w600k_mbf • Recommended fast phone mode"
     );
 
     companion object {
@@ -106,6 +106,7 @@ data class GallerySettings(
     val scanSpeedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
     val recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
     val enableFlipTta: Boolean = true,
+    val enableSmartZoom: Boolean = false,
     val includeVideosInFaceScan: Boolean = false,
     val albumSortMode: AlbumSortMode = AlbumSortMode.NEWEST,
     val minPhotosForUnnamed: Int = 2,
@@ -131,6 +132,7 @@ class AppPreferences(context: Context) {
             scanSpeedMode = ScanSpeedMode.fromOrdinal(prefs.getInt(KEY_SCAN_SPEED, ScanSpeedMode.EXTREME.ordinal)),
             recognizerProfile = RecognizerProfile.fromOrdinal(prefs.getInt(KEY_RECOGNIZER_PROFILE, RecognizerProfile.EXTREME_ADAFACE.ordinal)),
             enableFlipTta = prefs.getBoolean(KEY_ENABLE_FLIP_TTA, true),
+            enableSmartZoom = prefs.getBoolean(KEY_ENABLE_SMART_ZOOM, false),
             includeVideosInFaceScan = prefs.getBoolean(KEY_INCLUDE_VIDEOS_SCAN, false),
             albumSortMode = AlbumSortMode.fromOrdinal(prefs.getInt(KEY_ALBUM_SORT, AlbumSortMode.NEWEST.ordinal)),
             minPhotosForUnnamed = prefs.getInt(KEY_MIN_PHOTOS_UNNAMED, 2).coerceIn(1, 5),
@@ -168,6 +170,11 @@ class AppPreferences(context: Context) {
     fun setEnableFlipTta(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ENABLE_FLIP_TTA, enabled).apply()
         _settings.value = _settings.value.copy(enableFlipTta = enabled)
+    }
+
+    fun setEnableSmartZoom(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ENABLE_SMART_ZOOM, enabled).apply()
+        _settings.value = _settings.value.copy(enableSmartZoom = enabled)
     }
 
     fun setIncludeVideosInFaceScan(enabled: Boolean) {
@@ -227,6 +234,7 @@ class AppPreferences(context: Context) {
         const val KEY_SCAN_SPEED = "scan_speed_mode"
         const val KEY_RECOGNIZER_PROFILE = "recognizer_profile"
         const val KEY_ENABLE_FLIP_TTA = "enable_flip_tta"
+        const val KEY_ENABLE_SMART_ZOOM = "enable_smart_zoom"
         const val KEY_INCLUDE_VIDEOS_SCAN = "include_videos_in_face_scan"
         const val KEY_ALBUM_SORT = "album_sort_mode"
         const val KEY_MIN_PHOTOS_UNNAMED = "min_photos_unnamed"

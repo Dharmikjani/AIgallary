@@ -18,7 +18,6 @@ import androidx.work.WorkerParameters
 import com.djgallery.app.DJGalleryApplication
 import com.djgallery.app.data.local.MediaEntity
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 
 class FaceIndexWorker(
     appContext: Context,
@@ -38,6 +37,14 @@ class FaceIndexWorker(
             setForeground(createForegroundInfo(0))
         } catch (_: Throwable) {
             // Foreground promotion may be deferred on Android 14+ without notification permission
+        }
+
+        val preScanHeat = checkOverheatStop(applicationContext, bypassCache = true)
+        if (preScanHeat.shouldStop) {
+            val msg = preScanHeat.message ?: "Stopped: battery exceeded 45°C."
+            Log.w(TAG, msg)
+            prefs.setLastScanError(msg)
+            return Result.failure(Data.Builder().putString(KEY_ERROR, msg).build())
         }
 
         // Load ONNX models upfront so any asset/runtime issue surfaces clearly
@@ -91,7 +98,8 @@ class FaceIndexWorker(
                             recognizerProfile = currentSettings.recognizerProfile,
                             enableFlipTta = currentSettings.enableFlipTta,
                             skipClutter = currentSettings.skipClutterInFaceScan,
-                            includeVideos = currentSettings.includeVideosInFaceScan
+                            includeVideos = currentSettings.includeVideosInFaceScan,
+                            enableSmartZoom = currentSettings.enableSmartZoom
                         )
                         batchNewFaces.addAll(newIds)
                         totalNewFaces += newIds.size
@@ -114,9 +122,12 @@ class FaceIndexWorker(
                         } catch (_: Throwable) {
                         }
                     }
-                    val cooldownMs = getThermalCooldownMs(applicationContext)
-                    if (cooldownMs > 0L) {
-                        delay(cooldownMs)
+                    val overheat = checkOverheatStop(applicationContext)
+                    if (overheat.shouldStop) {
+                        val msg = overheat.message ?: "Stopped: battery exceeded 45°C."
+                        Log.w(TAG, msg)
+                        prefs.setLastScanError(msg)
+                        return Result.failure(Data.Builder().putString(KEY_ERROR, msg).build())
                     }
                 }
 

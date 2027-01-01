@@ -20,7 +20,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,7 +28,12 @@ import java.util.Locale
 
 data class ScanMetrics(
     val photosPerSec: Float = 0f,
-    val etaText: String? = null
+    val etaText: String? = null,
+    val batteryTempC: Float? = null,
+    val skippedClutterCount: Int = 0,
+    val exactDupsClonedCount: Int = 0,
+    val scannedInSession: Int = 0,
+    val facesInSession: Int = 0
 )
 
 /**
@@ -67,6 +71,15 @@ class FaceScanCoordinator(
             return
         }
 
+        val preScanHeat = checkOverheatStop(context, bypassCache = true)
+        if (preScanHeat.shouldStop) {
+            val msg = preScanHeat.message ?: "Stopped: battery exceeded 45°C."
+            Log.w(TAG, msg)
+            preferences.setLastScanError(msg)
+            _statusMessage.value = "Stopped (over 45°C)"
+            return
+        }
+
         FaceIndexWorker.cancel(context)
         preferences.setLastScanError(null)
         _isScanning.value = true
@@ -78,10 +91,14 @@ class FaceScanCoordinator(
             val myGen = ++activeScanGeneration
             var totalNewFaces = 0
             var processedCount = 0
+            var skippedClutterCount = 0
+            var exactDupsClonedCount = 0
             try {
+                val initBatTemp = readBatteryTempC(context)
+                val initOsThermal = readOsThermalStatus(context)
                 Log.i(
                     TAG,
-                    "Scan started (det=${settings.scanSpeedMode}, rec=${settings.recognizerProfile}, flipTta=${settings.enableFlipTta}, videos=${settings.includeVideosInFaceScan}, forceImmediate=$forceImmediate)"
+                    "Scan started (det=${settings.scanSpeedMode}, rec=${settings.recognizerProfile}, flipTta=${settings.enableFlipTta}, smartZoom=${settings.enableSmartZoom}, skipClutter=${settings.skipClutterInFaceScan}, videos=${settings.includeVideosInFaceScan}, bat=${initBatTemp ?: "?"}C, osThermal=$initOsThermal, forceImmediate=$forceImmediate)"
                 )
                 faceEngine.warmupModels(
                     speedMode = settings.scanSpeedMode,
@@ -96,6 +113,7 @@ class FaceScanCoordinator(
                     includeVideos = lastIncludeVideos
                 )
                 val bulkScanMode = remainingCount > BULK_SCAN_THRESHOLD
+                var overheatStopped = false
                 _statusMessage.value = "Scanning media..."
 
                 while (true) {
@@ -123,7 +141,9 @@ class FaceScanCoordinator(
                             try {
                                 for (item in batch) {
                                     if (item.isTrashed || (skipClutter && MediaRepository.isClutterItem(item))) {
-                                        prefetchChannel.send(PrefetchedMedia(item, skipStatus = MediaEntity.STATUS_SKIPPED))
+                                        prefetchChannel.send(
+                                            PrefetchedMedia(item, skipStatus = MediaEntity.STATUS_SKIPPED, isClutterSkip = true)
+                                        )
                                     } else if (item.isVideo) {
                                         if (!includeVideos) {
                                             prefetchChannel.send(PrefetchedMedia(item, skipStatus = MediaEntity.STATUS_SKIPPED))
@@ -162,6 +182,9 @@ class FaceScanCoordinator(
                             try {
                                 val newIds = when {
                                     prefetched.skipStatus != null -> {
+                                        if (prefetched.isClutterSkip) {
+                                            skippedClutterCount++
+                                        }
                                         if (prefetched.skipStatus == MediaEntity.STATUS_ERROR) {
                                             Log.w(TAG, "Failed to decode media ${item.mediaStoreId} (${item.mimeType})")
                                         }
@@ -191,7 +214,9 @@ class FaceScanCoordinator(
                                             decodeMs = prefetched.decodeMs,
                                             speedMode = currentSettings.scanSpeedMode,
                                             recognizerProfile = currentSettings.recognizerProfile,
-                                            enableFlipTta = currentSettings.enableFlipTta
+                                            enableFlipTta = currentSettings.enableFlipTta,
+                                            enableSmartZoom = currentSettings.enableSmartZoom,
+                                            onExactDupCloned = { exactDupsClonedCount++ }
                                         )
                                     }
                                     else -> emptyList()
@@ -225,7 +250,17 @@ class FaceScanCoordinator(
                                 processedCount / elapsedSec
                             }
                             val eta = formatEta(remainingCount, pps)
-                            _metrics.value = ScanMetrics(photosPerSec = pps, etaText = eta)
+                            // Thermal safety: full speed up to 45°C, stop scanning above 45°C
+                            val overheat = checkOverheatStop(context)
+                            _metrics.value = ScanMetrics(
+                                photosPerSec = pps,
+                                etaText = eta,
+                                batteryTempC = overheat.batteryTempC,
+                                skippedClutterCount = skippedClutterCount,
+                                exactDupsClonedCount = exactDupsClonedCount,
+                                scannedInSession = processedCount,
+                                facesInSession = totalNewFaces
+                            )
 
                             if (processedCount % 5 == 0 || remainingCount == 0) {
                                 FaceScanForegroundService.renewWakeLockIfDue()
@@ -237,15 +272,19 @@ class FaceScanCoordinator(
                                 FaceScanForegroundService.updateNotification(context, notifText)
                             }
 
-                            // Thermal pacing: only pause on SEVERE/CRITICAL (OS DVFS handles mild warmth)
-                            val cooldownMs = getThermalCooldownMs(context)
-                            if (cooldownMs > 0L) {
-                                _statusMessage.value = "Cooling down device..."
-                                delay(cooldownMs)
-                                _statusMessage.value = "Scanning media..."
+                            if (overheat.shouldStop) {
+                                val msg = overheat.message ?: "Stopped: battery exceeded 45°C."
+                                Log.w(TAG, msg)
+                                preferences.setLastScanError(msg)
+                                _statusMessage.value = "Stopped (over 45°C)"
+                                overheatStopped = true
+                                prefetchChannel.cancel()
+                                break
                             }
                         }
                     }
+
+                    if (overheatStopped) break
 
                     // Skip costly per-batch incremental clustering during bulk scans (> 200 items);
                     // final reclusterAll() runs cleanly once at the end (Web parity).
@@ -258,7 +297,7 @@ class FaceScanCoordinator(
                     }
                 }
 
-                if (totalNewFaces > 0) {
+                if (totalNewFaces > 0 && !overheatStopped) {
                     val finalSettings = preferences.settings.value
                     _statusMessage.value = "Grouping faces..."
                     FaceScanForegroundService.updateNotification(context, "Grouping detected faces...")
@@ -267,7 +306,9 @@ class FaceScanCoordinator(
                         modelVersion = finalSettings.recognizerProfile.modelVersion
                     )
                 }
-                _statusMessage.value = null
+                if (!overheatStopped) {
+                    _statusMessage.value = null
+                }
             } catch (ce: CancellationException) {
                 _statusMessage.value = "Paused"
                 throw ce
@@ -304,6 +345,14 @@ class FaceScanCoordinator(
      */
     fun retryZeroFaces(scoreThreshold: Float = 0.38f) {
         if (scanJob?.isActive == true) return
+        val preRetryHeat = checkOverheatStop(context, bypassCache = true)
+        if (preRetryHeat.shouldStop) {
+            val msg = preRetryHeat.message ?: "Stopped: battery exceeded 45°C."
+            Log.w(TAG, msg)
+            preferences.setLastScanError(msg)
+            _statusMessage.value = "Stopped (over 45°C)"
+            return
+        }
         val settings = preferences.settings.value
         val activeModelVersion = settings.recognizerProfile.modelVersion
         FaceIndexWorker.cancel(context)
@@ -340,7 +389,8 @@ class FaceScanCoordinator(
                             skipClutter = false,
                             includeVideos = false,
                             scoreThreshold = scoreThreshold,
-                            skipExactDupCheck = true
+                            skipExactDupCheck = true,
+                            enableSmartZoom = true
                         )
                         newFaceIds.addAll(ids)
                     } catch (ce: CancellationException) {
@@ -359,6 +409,14 @@ class FaceScanCoordinator(
                             context,
                             "10G Retry $done/${items.size} • +${newFaceIds.size} faces"
                         )
+                    }
+                    val overheat = checkOverheatStop(context)
+                    if (overheat.shouldStop) {
+                        val msg = overheat.message ?: "Stopped: battery exceeded 45°C."
+                        Log.w(TAG, msg)
+                        preferences.setLastScanError(msg)
+                        _statusMessage.value = "Stopped (over 45°C)"
+                        return@launch
                     }
                 }
 
@@ -412,24 +470,85 @@ class FaceScanCoordinator(
         val rgbImage: RgbImageBuffer? = null,
         val dHash: Long = 0L,
         val decodeMs: Long = 0L,
-        val skipStatus: Int? = null
+        val skipStatus: Int? = null,
+        val isClutterSkip: Boolean = false
     )
 
     private companion object {
         const val TAG = "FaceScanCoordinator"
-        const val BATCH_SIZE = 30
+        const val BATCH_SIZE = 120
         const val PREFETCH_CAPACITY = 2
         const val ETA_WINDOW_SIZE = 30
         const val BULK_SCAN_THRESHOLD = 200
     }
 }
 
-internal fun getThermalCooldownMs(context: Context): Long {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0L
-    val pm = context.getSystemService(PowerManager::class.java) ?: return 0L
-    return when {
-        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> 2500L
-        pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 800L
-        else -> 0L
+internal const val MAX_SCAN_BATTERY_TEMP_C = 45.0f
+
+internal data class ThermalStopCheck(
+    val shouldStop: Boolean,
+    val batteryTempC: Float?,
+    val message: String? = null
+)
+
+@Volatile
+private var lastThermalCheckMs: Long = 0L
+
+@Volatile
+private var cachedThermalStopCheck: ThermalStopCheck = ThermalStopCheck(shouldStop = false, batteryTempC = null)
+
+internal fun readBatteryTempC(context: Context): Float? {
+    val batIntent = try {
+        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    } catch (_: Throwable) {
+        null
     }
+    val rawTemp = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+    return if (rawTemp != Int.MIN_VALUE && rawTemp > 0) rawTemp / 10f else null
+}
+
+internal fun readOsThermalStatus(context: Context): Int {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return PowerManager.THERMAL_STATUS_NONE
+    return context.getSystemService(PowerManager::class.java)?.currentThermalStatus
+        ?: PowerManager.THERMAL_STATUS_NONE
+}
+
+internal fun checkOverheatStop(context: Context, bypassCache: Boolean = false): ThermalStopCheck {
+    val nowMs = SystemClock.elapsedRealtime()
+    if (!bypassCache && lastThermalCheckMs != 0L && nowMs - lastThermalCheckMs < 2_000L) {
+        return cachedThermalStopCheck
+    }
+    lastThermalCheckMs = nowMs
+
+    val batTempC = readBatteryTempC(context)
+    // No throttling or pause at or below 45°C; stop scanning strictly above 45°C.
+    // Ignores OEM thermal status when real battery temperature is available (e.g., Galaxy M14 5G stuck at SEVERE=3).
+    val result = if (batTempC != null) {
+        if (batTempC > MAX_SCAN_BATTERY_TEMP_C) {
+            ThermalStopCheck(
+                shouldStop = true,
+                batteryTempC = batTempC,
+                message = String.format(
+                    Locale.US,
+                    "Stopped: battery reached %.1f°C (limit 45°C). Let phone cool down, then tap Scan.",
+                    batTempC
+                )
+            )
+        } else {
+            ThermalStopCheck(shouldStop = false, batteryTempC = batTempC)
+        }
+    } else {
+        val thermalStatus = readOsThermalStatus(context)
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL) {
+            ThermalStopCheck(
+                shouldStop = true,
+                batteryTempC = null,
+                message = "Stopped: device reported critical temperature. Let phone cool down, then tap Scan."
+            )
+        } else {
+            ThermalStopCheck(shouldStop = false, batteryTempC = null)
+        }
+    }
+    cachedThermalStopCheck = result
+    return result
 }

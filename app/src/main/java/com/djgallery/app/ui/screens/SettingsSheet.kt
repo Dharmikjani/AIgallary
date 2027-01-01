@@ -1,25 +1,52 @@
 package com.djgallery.app.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.djgallery.app.data.prefs.GallerySettings
@@ -28,7 +55,7 @@ import com.djgallery.app.data.prefs.ScanSpeedMode
 import com.djgallery.app.data.prefs.StrictnessLevel
 import com.djgallery.app.data.prefs.ThemeMode
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsBottomSheet(
     settings: GallerySettings,
@@ -37,6 +64,7 @@ fun SettingsBottomSheet(
     onScanSpeedChange: (ScanSpeedMode) -> Unit,
     onRecognizerProfileChange: (RecognizerProfile) -> Unit,
     onFlipTtaChange: (Boolean) -> Unit,
+    onSmartZoomChange: (Boolean) -> Unit,
     onIncludeVideosChange: (Boolean) -> Unit,
     onAutoScanChange: (Boolean) -> Unit,
     onSkipClutterScanChange: (Boolean) -> Unit,
@@ -49,182 +77,587 @@ fun SettingsBottomSheet(
     onImportBackup: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isFastMatcher = settings.recognizerProfile == RecognizerProfile.FAST_MBF
+    val isFastFinder = settings.scanSpeedMode == ScanSpeedMode.BALANCED
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .padding(horizontal = 16.dp, vertical = 6.dp)
         ) {
-            Text(
-                text = "DJ Gallery Settings",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
-            )
-
-            Text("Theme", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ThemeMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = settings.themeMode == mode,
-                        onClick = { onThemeChange(mode) },
-                        label = { Text(mode.label) }
-                    )
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Everything runs 100% offline on your phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
-            Text("Face Detection Model", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScanSpeedMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = settings.scanSpeedMode == mode,
-                        onClick = { onScanSpeedChange(mode) },
-                        label = { Text(mode.label) }
-                    )
-                }
+            // Live summary of current scan configuration
+            val profileTitle = when {
+                isFastFinder && isFastMatcher && !settings.enableFlipTta -> "Fast Mode Active"
+                isFastMatcher -> "Balanced Mode Active"
+                else -> "Max Accuracy Mode Active"
             }
-            Text(
-                text = settings.scanSpeedMode.description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Text("Face Recognizer Model", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RecognizerProfile.entries.forEach { profile ->
-                    FilterChip(
-                        selected = settings.recognizerProfile == profile,
-                        onClick = { onRecognizerProfileChange(profile) },
-                        label = {
-                            Text(if (profile == RecognizerProfile.EXTREME_ADAFACE) "Extreme" else "Fast")
-                        }
-                    )
-                }
+            val profileHint = when {
+                isFastFinder && isFastMatcher && !settings.enableFlipTta ->
+                    "Best speed for scanning large phone galleries"
+                isFastMatcher ->
+                    "Good mix of speed and face matching accuracy"
+                else ->
+                    "Slowest on phone, strongest for dark or side faces"
             }
-            Text(
-                text = "${settings.recognizerProfile.description} • Isolated v${settings.recognizerProfile.modelVersion}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            SettingSwitchRow(
-                title = "Flip TTA (Horizontal Mirror)",
-                subtitle = "Averages normal + mirrored embeddings for better accuracy (~2× slower)",
-                checked = settings.enableFlipTta,
-                onCheckedChange = onFlipTtaChange
-            )
-
-            SettingSwitchRow(
-                title = "Include videos in face scan",
-                subtitle = "Samples up to 6 keyframes per video & adds seek chips in viewer",
-                checked = settings.includeVideosInFaceScan,
-                onCheckedChange = onIncludeVideosChange
-            )
-
-            Text("Face Grouping Strictness", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StrictnessLevel.entries.forEach { level ->
-                    FilterChip(
-                        selected = settings.strictness == level,
-                        onClick = { onStrictnessChange(level) },
-                        label = { Text(level.label) }
-                    )
-                }
-            }
-            Text(
-                text = settings.strictness.description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            SettingSwitchRow(
-                title = "Auto-scan new photos",
-                subtitle = "Automatically group faces in new camera photos",
-                checked = settings.autoScanNewPhotos,
-                onCheckedChange = onAutoScanChange
-            )
-
-            SettingSwitchRow(
-                title = "Skip clutter in face scan",
-                subtitle = "Skips screenshots, WhatsApp memes, bills & documents",
-                checked = settings.skipClutterInFaceScan,
-                onCheckedChange = onSkipClutterScanChange
-            )
-
-            SettingSwitchRow(
-                title = "Index only while charging",
-                subtitle = "Saves battery on Galaxy M14 5G during large scans",
-                checked = settings.requireCharging,
-                onCheckedChange = onRequireChargingChange
-            )
-
-            SettingSwitchRow(
-                title = "Show hidden people",
-                subtitle = "Include people you chose to hide in People tab",
-                checked = settings.showHiddenPeople,
-                onCheckedChange = onShowHiddenPeopleChange
-            )
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedButton(
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = profileTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = "Index v${settings.recognizerProfile.modelVersion}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = profileHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    )
+                    Text(
+                        text = buildString {
+                            append(if (isFastFinder) "2.5G Finder" else "10G Finder")
+                            append(" • ")
+                            append(if (isFastMatcher) "Fast MBF" else "AdaFace")
+                            append(" • ")
+                            append(if (settings.enableFlipTta) "Mirror ON" else "Mirror OFF")
+                            if (settings.enableSmartZoom) append(" • Smart Zoom")
+                            append(" • ")
+                            append(if (settings.skipClutterInFaceScan) "Clutter skipped" else "All images")
+                            if (settings.includeVideosInFaceScan) append(" • Videos ON")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                    )
+                }
+            }
+
+            // Section 1: Scan Speed & Accuracy
+            SettingsSectionCard(
+                icon = Icons.Filled.Speed,
+                title = "Scan Speed & Accuracy",
+                subtitle = "Choose faster scanning or deeper face recognition"
+            ) {
+                Text(
+                    text = "1. Face Finder",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Controls how thoroughly each photo is searched for faces.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                OptionChoiceCard(
+                    title = "Fast Finder (2.5G)",
+                    badge = "Recommended",
+                    subtitle = "Quickly detects faces in normal photos & selfies.",
+                    selected = settings.scanSpeedMode == ScanSpeedMode.BALANCED,
+                    onClick = { onScanSpeedChange(ScanSpeedMode.BALANCED) }
+                )
+                OptionChoiceCard(
+                    title = "Max Finder (10G)",
+                    badge = "Slower",
+                    subtitle = "Better at catching tiny, distant, or side-profile faces.",
+                    selected = settings.scanSpeedMode == ScanSpeedMode.EXTREME,
+                    onClick = { onScanSpeedChange(ScanSpeedMode.EXTREME) }
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                Text(
+                    text = "2. Face Matcher",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Controls how accurately faces are matched to the same person.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                OptionChoiceCard(
+                    title = "Fast Matcher (w600k_mbf)",
+                    badge = "Recommended",
+                    subtitle = "Much faster on phones with strong everyday accuracy.",
+                    selected = settings.recognizerProfile == RecognizerProfile.FAST_MBF,
+                    onClick = { onRecognizerProfileChange(RecognizerProfile.FAST_MBF) }
+                )
+                OptionChoiceCard(
+                    title = "Max Accuracy (AdaFace)",
+                    badge = "Very Slow",
+                    subtitle = "Strongest for low light, blur & tough angles. Uses more battery & time.",
+                    selected = settings.recognizerProfile == RecognizerProfile.EXTREME_ADAFACE,
+                    onClick = { onRecognizerProfileChange(RecognizerProfile.EXTREME_ADAFACE) }
+                )
+
+                InfoNoteBanner(
+                    text = "Each matcher keeps its own separate index (v2 AdaFace vs v3 Fast). Switching does not erase or mix the other model's results — it simply scans for the selected one."
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                SettingSwitchRow(
+                    title = "Double-check mirrored face",
+                    subtitle = if (isFastMatcher) {
+                        "Improves tricky side/dim faces. Smart-skips clear front faces on Fast Matcher."
+                    } else {
+                        "Always checks both normal + flipped face on AdaFace (~2× slower per face)."
+                    },
+                    checked = settings.enableFlipTta,
+                    onCheckedChange = onFlipTtaChange
+                )
+
+                SettingSwitchRow(
+                    title = "Small faces boost (Smart Zoom)",
+                    subtitle = "Off by default for ~2× faster group photos. Turn ON to re-scan zoomed tiles on 3+ face crowds for tiny back-row faces.",
+                    checked = settings.enableSmartZoom,
+                    onCheckedChange = onSmartZoomChange
+                )
+
+                SettingSwitchRow(
+                    title = "Skip screenshots & clutter",
+                    subtitle = "Recommended ON — skips screenshots, memes, bills & documents to scan much faster.",
+                    checked = settings.skipClutterInFaceScan,
+                    onCheckedChange = onSkipClutterScanChange
+                )
+
+                SettingSwitchRow(
+                    title = "Include videos in scan",
+                    subtitle = "Checks up to 6 frames per video for viewer seek chips. Much slower than photos.",
+                    checked = settings.includeVideosInFaceScan,
+                    onCheckedChange = onIncludeVideosChange
+                )
+            }
+
+            // Section 2: Face Grouping
+            SettingsSectionCard(
+                icon = Icons.Filled.Group,
+                title = "People Grouping",
+                subtitle = "Control how strictly faces are grouped together"
+            ) {
+                Text(
+                    text = "Grouping strictness",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    StrictnessLevel.entries.forEach { level ->
+                        FilterChip(
+                            selected = settings.strictness == level,
+                            onClick = { onStrictnessChange(level) },
+                            label = { Text(level.label) }
+                        )
+                    }
+                }
+                Text(
+                    text = settings.strictness.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Tip: Tap \"Re-group Faces\" below after changing this — no re-scan needed.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                SettingSwitchRow(
+                    title = "Show hidden people",
+                    subtitle = "Show people you previously hid inside the People tab.",
+                    checked = settings.showHiddenPeople,
+                    onCheckedChange = onShowHiddenPeopleChange
+                )
+            }
+
+            // Section 3: Battery & Background
+            SettingsSectionCard(
+                icon = Icons.Filled.BatteryChargingFull,
+                title = "Battery & Heat Protection",
+                subtitle = "Manage background scanning and phone temperature"
+            ) {
+                SettingSwitchRow(
+                    title = "Auto-scan new photos",
+                    subtitle = "Automatically detects faces when you take or save new photos.",
+                    checked = settings.autoScanNewPhotos,
+                    onCheckedChange = onAutoScanChange
+                )
+                SettingSwitchRow(
+                    title = "Scan only while charging",
+                    subtitle = "Holds background indexing until your charger is connected.",
+                    checked = settings.requireCharging,
+                    onCheckedChange = onRequireChargingChange
+                )
+                InfoNoteBanner(
+                    text = "Battery heat guard: scans at full speed up to 45°C, and automatically stops if battery temperature goes above 45°C."
+                )
+            }
+
+            // Section 4: Appearance
+            SettingsSectionCard(
+                icon = Icons.Filled.Palette,
+                title = "Appearance",
+                subtitle = "Choose the app look"
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = { onThemeChange(mode) },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+            }
+
+            // Section 5: Library & Backup
+            SettingsSectionCard(
+                icon = Icons.Filled.Storage,
+                title = "Library & Backup",
+                subtitle = "Refresh, re-group, or back up your people data"
+            ) {
+                ActionButtonRow(
+                    label = "Refresh Library",
+                    hint = "Checks phone storage for newly added or deleted photos.",
                     onClick = {
                         onSyncMediaStore()
                         onDismiss()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Refresh")
-                }
-                OutlinedButton(
+                    }
+                )
+                ActionButtonRow(
+                    label = "Re-group Faces",
+                    hint = "Re-runs clustering with current strictness. Keeps scanned faces.",
+                    icon = Icons.Filled.Refresh,
                     onClick = {
                         onReclusterAll()
                         onDismiss()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Re-cluster")
-                }
-                OutlinedButton(
+                    }
+                )
+                ActionButtonRow(
+                    label = "Rescan All Photos",
+                    hint = "Starts face detection over from scratch for every photo.",
+                    isWarning = true,
                     onClick = {
                         onRescanAll()
                         onDismiss()
-                    },
-                    modifier = Modifier.weight(1f)
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Rescan All")
+                    OutlinedButton(
+                        onClick = {
+                            onExportBackup()
+                            onDismiss()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Export Backup")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onImportBackup()
+                            onDismiss()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Import Backup")
+                    }
                 }
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        onExportBackup()
-                        onDismiss()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Export Backup")
-                }
-                OutlinedButton(
-                    onClick = {
-                        onImportBackup()
-                        onDismiss()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Import Backup")
-                }
+                Text(
+                    text = "Backup saves your names, merges, and face groups to a file you can restore later.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(18.dp)
+            )
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun OptionChoiceCard(
+    title: String,
+    badge: String?,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val bgColor = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val borderColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    }
+    Surface(
+        shape = RoundedCornerShape(13.dp),
+        color = bgColor,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = if (selected) 1.5.dp else 0.75.dp,
+                color = borderColor,
+                shape = RoundedCornerShape(13.dp)
+            )
+            .clip(RoundedCornerShape(13.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Icon(
+                imageVector = if (selected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                    )
+                    if (!badge.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (badge == "Recommended") {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            }
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (badge == "Recommended") {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoNoteBanner(text: String) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(12.dp)
+            )
+    ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Info,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(16.dp)
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActionButtonRow(
+    label: String,
+    hint: String,
+    icon: ImageVector? = null,
+    isWarning: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 10.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        OutlinedButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(12.dp),
+            colors = if (isWarning) {
+                ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+            } else {
+                ButtonDefaults.outlinedButtonColors()
+            }
+        ) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+            Text(if (isWarning) "Rescan" else "Run")
         }
     }
 }
@@ -239,13 +672,26 @@ private fun SettingSwitchRow(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp)
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }

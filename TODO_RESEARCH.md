@@ -9,6 +9,7 @@
 
 - **Where:** `web/ai_engine.py` (`process_frame`), `app/src/main/java/com/djgallery/app/ai/FaceEngine.kt` (`extractFacesFromFrame`)
 - **Current behavior:** Automatically triggers extra overlapping SCRFD tile passes on high-res photos (`max(w, h) >= 960`) when `>= 3` faces with a small face (`< 75px`) or `>= 6` faces are detected.
+- **Update (2026-12-31):** Android `FaceEngine.kt` now **pre-filters** invalid tiny/low-confidence junk detections (`< 22px`, or `< 28px && score < 0.58`) before deciding `needsZoom`, logs per-phase timing `[det= zoom= side= emb=]` in `logcat`, and exposes **"Small faces boost (Smart Zoom)"** as an **opt-in toggle (default OFF)** in Settings (still enabled on 10G `retryZeroFaces`). Live M14 5G logs showed Smart Zoom took **`893–925 ms`** (~46–52% of group-photo work time) vs `414–587 ms` main detection and `316–397 ms` embedding.
 - **Cost:** `+215 ms` to `+433.5 ms` per group photo on `SCRFD-2.5G` (higher on `SCRFD-10G`).
 - **Research questions to test:**
   1. On a real sample of 50 wedding / family group photos, how many **additional true faces** does Smart Zoom recover compared to single-pass `640×640`?
@@ -37,3 +38,45 @@
 - **Research plan (only change if data justifies it):**
   1. Measure **isolated embedding ms/face** AND **end-to-end photos/sec** on both PC (`CPUExecutionProvider` / OpenVINO) and Galaxy M14 5G for `AdaFace` with Flip TTA = `Always ON` vs `Selective` vs `OFF`.
   2. Measure **Same/Different pair ROC & False Merge Rate** (see Point #4 in `REVIEW_POINTS.md`) on tough faces (side-profile, glasses, dark lighting) before changing the default.
+
+---
+
+## 4. XNNPACK on `w600k_mbf` Embedder Only / ONNX Runtime Upgrade
+
+- **Where:** `app/src/main/java/com/djgallery/app/ai/OnnxSessionConfig.kt`, `gradle/libs.versions.toml`
+- **Context:** XNNPACK EP was disabled globally in commit `0ae5d8d` because ORT `1.20.0` crashed natively (`SIGABRT`) inside `SCRFD` `createSession`.
+- **Research plan:**
+  1. Benchmark enabling XNNPACK **only on the embedder (`w600k_mbf`)** while keeping `SCRFD` on the safe CPU EP.
+  2. Check newer `onnxruntime-android` releases (`1.21+`) to see whether the SCRFD XNNPACK `SIGABRT` is fixed.
+  3. Always verify cold session creation + 50 real photos on Galaxy M14 5G (`SM_M146B`) before keeping enabled.
+
+---
+
+## 5. `w600k_mbf` INT8 Quantization (ARMv8.2 `dotprod` Speedup)
+
+- **Where:** `app/src/main/assets/models/w600k_mbf.onnx`
+- **Why interesting:** Unlike `AdaFace IR-101` (`~260 MB`), `w600k_mbf` is only `13.6 MB` FP32. Galaxy M14 5G's Cortex-A78 big cores support ARMv8.2-A `SDOT` (`dotprod`), so calibrated QDQ/INT8 quantization could significantly speed up group photos (`faces = 4–7`).
+- **Research plan:**
+  1. Quantize offline on PC using 200–500 real aligned face crops (static INT8 / QDQ calibration).
+  2. Measure cosine similarity drift between FP32 and INT8 embeddings on real pairs (target: mean sim `>= 0.995`, negligible ROC change).
+  3. Benchmark real ms/face on Galaxy M14 5G before shipping.
+
+---
+
+## 6. Mini 30–50 Pair Accuracy Check (Lighter Version of Review Point #4)
+
+- **Where:** Related to `REVIEW_POINTS.md` Point #4
+- **Goal:** Build a compact labeled set of **30–50 tricky real pairs** (siblings/lookalikes, glasses, beard, dim light, side angles) instead of 200 pairs so we can measure real False Merge Rate / Recall when comparing `Fast MBF (v3)` vs `AdaFace (v2)` and `Mirror Check ON/OFF`.
+
+---
+
+## 7. Post-Scan `reclusterAll()` Speed & Memory Check on Phone
+
+- **Where:** `FaceClusteringManager.kt`, related to `REVIEW_POINTS.md` Point #1
+- **Goal:** Once the current full gallery scan finishes on Galaxy M14 5G, measure actual `reclusterAll()` runtime and peak RAM usage on the full dataset (`v3`) to confirm whether Android clustering needs vectorization/pre-filtering or is already fast enough.
+
+---
+
+## 8. Git Sync (`origin/main`)
+
+- **Status:** Pending user approval — commit and push the latest thermal `45°C` stop rule, Settings UI redesign, and Smart Zoom/timing/prefetch/live-stats polish pack so home and office laptops stay in sync.

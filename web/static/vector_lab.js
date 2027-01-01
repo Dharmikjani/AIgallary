@@ -796,14 +796,24 @@
     const data = vlState.histData;
     if (!data) return;
     const { ctx, w, h } = resizeCanvas(canvas);
-    const padL = 48, padR = 20, padT = 26, padB = 34;
+    const padL = 48, padR = 20, padT = 32, padB = 34;
     const cw = w - padL - padR, ch = h - padT - padB;
     ctx.clearRect(0, 0, w, h);
 
-    const bins = data.bins || [], n = bins.length;
+    const edges = data.bin_edges || [];
+    const series = data.series || {};
+    const samePct = series.intra_pct || data.same_counts || [];
+    const diffPct = series.inter_nn_pct || data.diff_counts || [];
+    const sameRaw = series.intra_raw || samePct;
+    const diffRaw = series.inter_nn_raw || diffPct;
+    const n = Math.min(samePct.length, diffPct.length);
     if (!n) return;
-    const maxVal = Math.max(1, ...data.same_counts, ...data.diff_counts);
-    const xOf = s => padL + Math.max(0, Math.min(1, s)) * cw;
+
+    const lo = edges.length >= 2 ? edges[0] : -0.10;
+    const hi = edges.length >= 2 ? edges[edges.length - 1] : 1.00;
+    const span = Math.max(0.01, hi - lo);
+    const maxVal = Math.max(1, ...samePct, ...diffPct);
+    const xOf = s => padL + Math.max(0, Math.min(1, (s - lo) / span)) * cw;
 
     ctx.strokeStyle = "rgba(148,163,184,0.16)";
     ctx.lineWidth = 1;
@@ -814,8 +824,8 @@
     const barW = Math.max(2, cw / n - 1);
     for (let i = 0; i < n; i++) {
       const bx = padL + (i / n) * cw;
-      const dh = (data.diff_counts[i] / maxVal) * ch;
-      const sh = (data.same_counts[i] / maxVal) * ch;
+      const dh = (diffPct[i] / maxVal) * ch;
+      const sh = (samePct[i] / maxVal) * ch;
       ctx.fillStyle = "rgba(239,68,68,0.55)"; ctx.fillRect(bx, padT + ch - dh, barW, dh);
       ctx.fillStyle = "rgba(34,197,94,0.65)"; ctx.fillRect(bx, padT + ch - sh, barW, sh);
     }
@@ -824,23 +834,36 @@
     ctx.textAlign = "center";
     for (let t = 0; t <= 10; t += 2) ctx.fillText(`${t * 10}%`, xOf(t / 10), h - 10);
 
-    const th = data.thresholds;
-    for (const [val, label, col] of [[th.snn_min_sim, "Match", "#fbbf24"], [th.merge_thresh, "Merge", "#38bdf8"]]) {
-      const tx = xOf(val);
-      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+    const markers = Array.isArray(data.markers) && data.markers.length
+      ? data.markers
+      : [
+          { label: "Assign", value: data.thresholds?.assign ?? 0.50, color: "#38bdf8" },
+        ];
+    for (let i = 0; i < markers.length; i++) {
+      const m = markers[i];
+      if (m == null || typeof m.value !== "number") continue;
+      const tx = xOf(m.value);
+      ctx.strokeStyle = m.color || "#38bdf8";
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 4]);
       ctx.beginPath(); ctx.moveTo(tx, padT); ctx.lineTo(tx, padT + ch); ctx.stroke(); ctx.setLineDash([]);
-      ctx.fillStyle = col; ctx.font = "bold 11px system-ui, sans-serif"; ctx.fillText(`${label} ${Math.round(val * 100)}%`, tx, padT - 9);
+      ctx.fillStyle = m.color || "#38bdf8";
+      ctx.font = "bold 10px system-ui, sans-serif";
+      const ly = (i % 2 === 0) ? (padT - 16) : (padT - 5);
+      ctx.fillText(`${m.label} ${Math.round(m.value * 100)}%`, tx, ly);
     }
     if (hoverX !== null && hoverX >= padL && hoverX <= w - padR) {
       const bi = Math.max(0, Math.min(n - 1, Math.floor(((hoverX - padL) / cw) * n)));
+      const b0 = edges.length > bi ? edges[bi] : (lo + (bi / n) * span);
+      const b1 = edges.length > bi + 1 ? edges[bi + 1] : (b0 + span / n);
       ctx.strokeStyle = "rgba(255,255,255,0.4)";
       ctx.beginPath(); ctx.moveTo(hoverX, padT); ctx.lineTo(hoverX, padT + ch); ctx.stroke();
       const tip = document.getElementById("vlHistTip");
       if (tip) {
         tip.style.display = "block";
-        tip.style.left = `${Math.min(w - 190, Math.max(10, hoverX + 12))}px`;
+        tip.style.left = `${Math.min(w - 210, Math.max(10, hoverX + 12))}px`;
         tip.style.top = "38px";
-        tip.innerHTML = `<strong>${Math.round(bins[bi] * 100)}%–${Math.round((bins[bi] + 0.02) * 100)}%</strong><br><span style="color:#22c55e">Same: ${data.same_counts[bi]}</span> • <span style="color:#f87171">Diff: ${data.diff_counts[bi]}</span>`;
+        tip.innerHTML = `<strong>${Math.round(b0 * 100)}%–${Math.round(b1 * 100)}%</strong><br><span style="color:#22c55e">Same: ${sameRaw[bi]} (${samePct[bi]}%)</span><br><span style="color:#f87171">Diff: ${diffRaw[bi]} (${diffPct[bi]}%)</span>`;
       }
     }
   }
@@ -904,7 +927,7 @@
         <button class="btn btn-sm" id="vlClearSelBtn" ${selCount ? "" : "disabled"}>Clear (${selCount})</button>
         <span style="flex:1"></span>
         <button class="btn btn-sm" id="vlUndoMergeBtn" ${vlState.lastMergeUndoable ? "" : "disabled"}>↩ Undo Last Merge</button>
-        <button class="btn btn-sm" id="vlBulkBlockBtn" ${selCount ? "" : "disabled"}>Block Selected (${selCount})</button>
+        <button class="btn btn-sm" id="vlBulkBlockBtn" ${selCount ? "" : "disabled"}>Mark Different (${selCount})</button>
         <button class="btn btn-primary btn-sm" id="vlBulkMergeBtn" ${selCount ? "" : "disabled"}>Merge Selected (${selCount})</button>
       </div>` : ""}
       ${!pairs.length
@@ -944,7 +967,7 @@
     const updateSelUI = () => {
       const c = vlState.selectedDupKeys.size;
       const cl = document.getElementById("vlClearSelBtn"); if (cl) { cl.textContent = `Clear (${c})`; cl.disabled = !c; }
-      const bb = document.getElementById("vlBulkBlockBtn"); if (bb) { bb.textContent = `Block Selected (${c})`; bb.disabled = !c; }
+      const bb = document.getElementById("vlBulkBlockBtn"); if (bb) { bb.textContent = `Mark Different (${c})`; bb.disabled = !c; }
       const bm = document.getElementById("vlBulkMergeBtn"); if (bm) { bm.textContent = `Merge Selected (${c})`; bm.disabled = !c; }
     };
     root.querySelectorAll("[data-dp-chk]").forEach(chk => chk.onchange = () => {
@@ -971,12 +994,13 @@
       if (!chosen.length) return;
       const res = await vlState.api("/api/people/bulk-pair-action", { method: "POST", body: JSON.stringify({ action, pairs: chosen }) });
       vlState.selectedDupKeys.clear();
+      const count = res.processed ?? (action === "merge" ? res.merged_people : res.blocked_pairs) ?? 0;
       if (action === "merge") vlState.lastMergeUndoable = !!res.undo_available;
-      vlState.showSnackbar(action === "merge" ? `Merged ${res.merged_people || 0} people` : `Blocked ${res.blocked_pairs || 0} pairs`);
+      vlState.showSnackbar(action === "merge" ? `Merged ${count} people` : `Marked ${count} pair(s) different`);
       await vlState.refreshOverview(); vlState.renderApp();
     });
     const bm = document.getElementById("vlBulkMergeBtn"); if (bm) bm.onclick = () => runBulk("merge");
-    const bb = document.getElementById("vlBulkBlockBtn"); if (bb) bb.onclick = () => runBulk("block");
+    const bb = document.getElementById("vlBulkBlockBtn"); if (bb) bb.onclick = () => runBulk("reject");
     root.querySelectorAll("[data-dp-merge]").forEach(btn => btn.onclick = () => vlState.safeAction(async () => {
       const [pa, pb] = btn.dataset.dpMerge.split(":").map(Number);
       const res = await vlState.api("/api/people/merge", { method: "POST", body: JSON.stringify({ source_ids: [pb], target_id: pa }) });
@@ -991,17 +1015,22 @@
   }
 
   function renderHistogramMode(root) {
-    const h = vlState.histData;
-    const th = h.thresholds;
+    const h = vlState.histData || {};
+    const th = h.thresholds || {};
+    const stats = h.stats || {};
+    const sameMed = stats.intra?.p50 ?? h.same_stats?.median ?? 0;
+    const diffMed = stats.inter_nn?.p50 ?? h.diff_stats?.median ?? 0;
     const ov = vlState.getOverview && vlState.getOverview();
     const curStrict = (ov && ov.settings && ov.settings.strictness) || h.strictness || "balanced";
-    const gap = Math.round(((h.same_stats.median || 0) - (h.diff_stats.median || 0)) * 100);
+    const gap = Math.round((sameMed - diffMed) * 100);
+    const assignPct = th.assign != null ? `${Math.round(th.assign * 100)}%` : "—";
+    const mergePct = th.merge != null ? `${Math.round(th.merge * 100)}%` : (th.merge_thresh != null ? `${Math.round(th.merge_thresh * 100)}%` : assignPct);
     root.innerHTML = `
       ${topModeBarHtml()}
       <div class="vl-kpi-row">
-        <div class="vl-kpi"><span class="person-count">Same-person median</span><strong>${Math.round((h.same_stats.median || 0) * 100)}%</strong></div>
-        <div class="vl-kpi"><span class="person-count">Different-person median</span><strong>${Math.round((h.diff_stats.median || 0) * 100)}%</strong></div>
-        <div class="vl-kpi"><span class="person-count">Active thresholds</span><strong>${Math.round(th.snn_min_sim * 100)}% / ${Math.round(th.merge_thresh * 100)}%</strong></div>
+        <div class="vl-kpi"><span class="person-count">Same-person median</span><strong>${Math.round(sameMed * 100)}%</strong></div>
+        <div class="vl-kpi"><span class="person-count">Different-person median</span><strong>${Math.round(diffMed * 100)}%</strong></div>
+        <div class="vl-kpi"><span class="person-count">Active thresholds</span><strong>${assignPct} / ${mergePct}</strong></div>
       </div>
       <div class="vl-verdict">
         <strong>Separation gap: ${gap}%</strong> — Green bars = same person, Red bars = different people.

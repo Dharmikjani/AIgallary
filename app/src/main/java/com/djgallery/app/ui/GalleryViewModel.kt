@@ -532,6 +532,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun setScanSpeedMode(mode: ScanSpeedMode) = prefs.setScanSpeedMode(mode)
     fun setRecognizerProfile(profile: RecognizerProfile) = prefs.setRecognizerProfile(profile)
     fun setEnableFlipTta(enabled: Boolean) = prefs.setEnableFlipTta(enabled)
+    fun setEnableSmartZoom(enabled: Boolean) = prefs.setEnableSmartZoom(enabled)
     fun setIncludeVideosInFaceScan(enabled: Boolean) {
         val wasEnabled = settings.value.includeVideosInFaceScan
         prefs.setIncludeVideosInFaceScan(enabled)

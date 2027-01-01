@@ -697,6 +697,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
             onScanSpeedChange = viewModel::setScanSpeedMode,
             onRecognizerProfileChange = viewModel::setRecognizerProfile,
             onFlipTtaChange = viewModel::setEnableFlipTta,
+            onSmartZoomChange = viewModel::setEnableSmartZoom,
             onIncludeVideosChange = viewModel::setIncludeVideosInFaceScan,
             onAutoScanChange = viewModel::setAutoScanNewPhotos,
             onSkipClutterScanChange = viewModel::setSkipClutterInFaceScan,

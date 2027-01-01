@@ -146,6 +146,15 @@ class FaceEngine(
         }
     }
 
+    private data class FrameExtractStats(
+        var detMs: Long = 0L,
+        var zoomMs: Long = 0L,
+        var zoomRan: Boolean = false,
+        var sidewaysCount: Int = 0,
+        var sidewaysMs: Long = 0L,
+        var embMs: Long = 0L
+    )
+
     private fun extractFacesFromFrame(
         rgbImage: RgbImageBuffer,
         mediaStoreId: Long,
@@ -155,17 +164,33 @@ class FaceEngine(
         videoTimestampMs: Long?,
         scoreThreshold: Float = 0.45f,
         enableFlipTta: Boolean = true,
-        isExtremeRecognizer: Boolean = false
+        isExtremeRecognizer: Boolean = false,
+        enableSmartZoom: Boolean = false,
+        stats: FrameExtractStats? = null
     ): List<Pair<FaceEntity, FloatArray>> {
+        val tDet = SystemClock.elapsedRealtime()
         var detections = det.detect(rgbImage, scoreThreshold = scoreThreshold, nmsThreshold = 0.40f)
+        if (stats != null) stats.detMs = SystemClock.elapsedRealtime() - tDet
+
+        // Pre-filter tiny/low-confidence background junk BEFORE deciding Smart Zoom
+        // so garbage detections never trigger 2-4 extra 640x640 SCRFD tile passes.
+        val validDets = detections.filter { d ->
+            val bw = d.right - d.left
+            val bh = d.bottom - d.top
+            bw >= 22f && bh >= 22f && !(min(bw, bh) < 28f && d.score < 0.58f)
+        }
+
         // Adaptive SAHI Smart Zoom Pass (Web parity):
-        // Trigger tiles only on high-res group/crowd shots with small faces.
+        // Trigger tiles only on high-res group/crowd shots with real small faces.
         // Uses 2x1 horizontal on wide landscapes / 1x2 vertical on tall portraits (half the cost of 2x2).
-        val minDetDim = detections.minOfOrNull { min(it.right - it.left, it.bottom - it.top) } ?: 999f
-        val needsZoom = videoTimestampMs == null &&
+        val minDetDim = validDets.minOfOrNull { min(it.right - it.left, it.bottom - it.top) } ?: 999f
+        val needsZoom = enableSmartZoom &&
+            videoTimestampMs == null &&
             max(rgbImage.width, rgbImage.height) >= 960 &&
-            ((detections.size >= 3 && minDetDim < 75f) || (detections.size >= 6 && minDetDim < 96f))
+            ((validDets.size >= 3 && minDetDim < 75f) || (validDets.size >= 6 && minDetDim < 96f))
         if (needsZoom) {
+            val tZoom = SystemClock.elapsedRealtime()
+            if (stats != null) stats.zoomRan = true
             val iw = rgbImage.width
             val ih = rgbImage.height
             val ar = iw.toFloat() / max(1, ih).toFloat()
@@ -194,7 +219,7 @@ class FaceEngine(
                     )
                 }
             }
-            val combined = ArrayList<DetectedFace>(detections)
+            val combined = ArrayList<DetectedFace>(validDets)
             val neededTileLen = tw * th
             if (reusableTilePixels.size != neededTileLen) {
                 reusableTilePixels = IntArray(neededTileLen)
@@ -221,6 +246,9 @@ class FaceEngine(
             }
             // Use IoU + IoM (Intersection over Minimum) so tile-clipped duplicate faces are always suppressed
             detections = applyFaceNms(combined, iouThreshold = 0.35f, iomThreshold = 0.55f)
+            if (stats != null) stats.zoomMs = SystemClock.elapsedRealtime() - tZoom
+        } else {
+            detections = validDets
         }
         val w = rgbImage.width.toFloat()
         val h = rgbImage.height.toFloat()
@@ -235,7 +263,13 @@ class FaceEngine(
             if (minDim < 28f && d.score < 0.58f) continue
 
             val (aligned, effScore, effKps) = if (videoTimestampMs == null && (boxW / max(1f, boxH)) > SIDEWAYS_AR_RETRY_THRESH) {
-                retrySidewaysAlign(rgbImage, d, det)
+                val tSide = SystemClock.elapsedRealtime()
+                val res = retrySidewaysAlign(rgbImage, d, det)
+                if (stats != null) {
+                    stats.sidewaysCount++
+                    stats.sidewaysMs += SystemClock.elapsedRealtime() - tSide
+                }
+                res
             } else {
                 Triple(FaceAligner.alignFace(rgbImage, d.keypoints), d.score, d.keypoints)
             }
@@ -261,7 +295,9 @@ class FaceEngine(
                     !isCrispFrontal
                 }
             }
+            val tEmb = SystemClock.elapsedRealtime()
             val vector = emb.embed(aligned, useFlipTta = doFlip)
+            if (stats != null) stats.embMs += SystemClock.elapsedRealtime() - tEmb
 
             val kp = d.keypoints
             val entity = FaceEntity(
@@ -573,7 +609,8 @@ class FaceEngine(
         skipClutter: Boolean = false,
         includeVideos: Boolean = false,
         scoreThreshold: Float = 0.45f,
-        skipExactDupCheck: Boolean = false
+        skipExactDupCheck: Boolean = false,
+        enableSmartZoom: Boolean = false
     ): List<Long> = withContext(Dispatchers.Default) {
         val modelVersion = recognizerProfile.modelVersion
         if (media.isTrashed || (skipClutter && MediaRepository.isClutterItem(media))) {
@@ -621,7 +658,8 @@ class FaceEngine(
             recognizerProfile = recognizerProfile,
             enableFlipTta = enableFlipTta,
             scoreThreshold = scoreThreshold,
-            skipExactDupCheck = skipExactDupCheck
+            skipExactDupCheck = skipExactDupCheck,
+            enableSmartZoom = enableSmartZoom
         )
     }
 
@@ -638,7 +676,9 @@ class FaceEngine(
         recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
         enableFlipTta: Boolean = true,
         scoreThreshold: Float = 0.45f,
-        skipExactDupCheck: Boolean = false
+        skipExactDupCheck: Boolean = false,
+        enableSmartZoom: Boolean = false,
+        onExactDupCloned: (() -> Unit)? = null
     ): List<Long> = withContext(Dispatchers.Default) {
         val modelVersion = recognizerProfile.modelVersion
 
@@ -687,6 +727,7 @@ class FaceEngine(
                             media.dateModifiedSec
                         )
                     }
+                    onExactDupCloned?.invoke()
                     Log.i(TAG, "media=${media.mediaStoreId} exact dup of ${dup.mediaStoreId} cloned=${clonedIds.size} faces v=$modelVersion")
                     return@withContext clonedIds
                 }
@@ -697,6 +738,7 @@ class FaceEngine(
         val transferCands = loadTransferCandidates(media.mediaStoreId, modelVersion)
 
         val tWork = SystemClock.elapsedRealtime()
+        val stats = FrameExtractStats()
         val extracted = loadMutex.withLock {
             ensureModelsLoadedLocked(speedMode, recognizerProfile, enableFlipTta)
             extractFacesFromFrame(
@@ -708,7 +750,9 @@ class FaceEngine(
                 videoTimestampMs = null,
                 scoreThreshold = scoreThreshold,
                 enableFlipTta = enableFlipTta,
-                isExtremeRecognizer = recognizerProfile == RecognizerProfile.EXTREME_ADAFACE
+                isExtremeRecognizer = recognizerProfile == RecognizerProfile.EXTREME_ADAFACE,
+                enableSmartZoom = enableSmartZoom,
+                stats = stats
             )
         }
         val newFaces = extracted.map { it.first }
@@ -727,7 +771,7 @@ class FaceEngine(
         val workMs = SystemClock.elapsedRealtime() - tWork
         Log.i(
             TAG,
-            "media=${media.mediaStoreId} (${rgbImage.width}x${rgbImage.height}) faces=${insertedIds.size} v=$modelVersion decode=${decodeMs}ms work=${workMs}ms"
+            "media=${media.mediaStoreId} (${rgbImage.width}x${rgbImage.height}) faces=${insertedIds.size} v=$modelVersion decode=${decodeMs}ms work=${workMs}ms [det=${stats.detMs} zoom=${stats.zoomMs}(${if (stats.zoomRan) 1 else 0}) side=${stats.sidewaysMs}(${stats.sidewaysCount}) emb=${stats.embMs}]"
         )
         return@withContext insertedIds
     }
