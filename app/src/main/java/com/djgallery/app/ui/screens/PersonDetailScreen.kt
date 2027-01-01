@@ -1,5 +1,6 @@
 package com.djgallery.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,7 +65,15 @@ fun PersonDetailScreen(
     var showMergeDialog by remember { mutableStateOf(false) }
     var showSplitDialog by remember { mutableStateOf(false) }
 
-    val selectionMode = selectedIds.isNotEmpty()
+    val validIds = remember(mediaList) { mediaList.mapTo(HashSet()) { it.mediaStoreId } }
+    val effectiveSelectedIds = remember(selectedIds, validIds) {
+        selectedIds.filterTo(HashSet()) { it in validIds }
+    }
+    val selectionMode = effectiveSelectedIds.isNotEmpty()
+
+    BackHandler(enabled = selectionMode) {
+        viewModel.clearMediaSelection()
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -89,11 +98,13 @@ fun PersonDetailScreen(
                     Column {
                         Text(
                             text = if (selectionMode) {
-                                "${selectedIds.size} selected"
+                                "${effectiveSelectedIds.size} selected"
                             } else {
                                 person?.name ?: "Unnamed Person"
                             },
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         if (!selectionMode) {
                             Text(
@@ -123,7 +134,7 @@ fun PersonDetailScreen(
                         ) {
                             Icon(
                                 imageVector = if (person?.isPinned == true) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                                contentDescription = "Pin person"
+                                contentDescription = if (person?.isPinned == true) "Unpin person" else "Pin person"
                             )
                         }
                         IconButton(
@@ -133,7 +144,7 @@ fun PersonDetailScreen(
                         ) {
                             Icon(
                                 imageVector = if (person?.isHidden == true) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-                                contentDescription = "Hide person"
+                                contentDescription = if (person?.isHidden == true) "Unhide person" else "Hide person"
                             )
                         }
                     }
@@ -158,7 +169,7 @@ fun PersonDetailScreen(
                 DateGroupedMediaGrid(
                     mediaList = mediaList,
                     columns = settings.gridColumns,
-                    selectedIds = selectedIds,
+                    selectedIds = effectiveSelectedIds,
                     onMediaClick = { item ->
                         if (selectionMode) {
                             viewModel.toggleMediaSelection(item.mediaStoreId)
@@ -170,7 +181,7 @@ fun PersonDetailScreen(
                         viewModel.toggleMediaSelection(item.mediaStoreId)
                     },
                     onToggleDaySelection = viewModel::toggleDaySelection,
-                    contentPadding = PaddingValues(bottom = if (selectionMode) 84.dp else 16.dp),
+                    contentPadding = PaddingValues(bottom = if (selectionMode) 108.dp else 16.dp),
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -189,46 +200,68 @@ fun PersonDetailScreen(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        if (selectedIds.size == 1) {
-                            IconButton(
+                        if (effectiveSelectedIds.size == 1) {
+                            androidx.compose.material3.TextButton(
                                 onClick = {
-                                    viewModel.setPersonCoverFromMedia(personId, selectedIds.first())
+                                    viewModel.setPersonCoverFromMedia(personId, effectiveSelectedIds.first())
                                     viewModel.clearMediaSelection()
-                                }
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                             ) {
-                                Icon(Icons.Filled.AccountCircle, contentDescription = "Set as cover face")
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Filled.AccountCircle, contentDescription = "Set as cover face")
+                                    Text("Cover", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
-                        IconButton(
+                        androidx.compose.material3.TextButton(
                             onClick = {
-                                viewModel.rejectMediaFacesFromPerson(selectedIds, personId)
-                            }
+                                viewModel.rejectMediaFacesFromPerson(effectiveSelectedIds, personId)
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                         ) {
-                            Icon(
-                                Icons.Filled.PersonOff,
-                                contentDescription = "Not this person",
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
-                        IconButton(onClick = { showSplitDialog = true }) {
-                            Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = "Split into new person")
-                        }
-                        IconButton(
-                            onClick = {
-                                viewModel.ignoreMediaFacesFromPerson(selectedIds, personId)
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    Icons.Filled.PersonOff,
+                                    contentDescription = "Not this person",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                                Text("Wrong", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                             }
-                        ) {
-                            Icon(Icons.Outlined.VisibilityOff, contentDescription = "Ignore face boxes")
                         }
-                        IconButton(
+                        androidx.compose.material3.TextButton(
+                            onClick = { showSplitDialog = true },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = "Split into new person")
+                                Text("Split", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        androidx.compose.material3.TextButton(
                             onClick = {
-                                val chosen = mediaList.filter { it.mediaStoreId in selectedIds }
+                                viewModel.ignoreMediaFacesFromPerson(effectiveSelectedIds, personId)
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Outlined.VisibilityOff, contentDescription = "Ignore face boxes")
+                                Text("Ignore", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                val chosen = mediaList.filter { it.mediaStoreId in effectiveSelectedIds }
                                 onShareSelected(chosen)
-                            }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                         ) {
-                            Icon(Icons.Filled.Share, contentDescription = "Share")
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Filled.Share, contentDescription = "Share")
+                                Text("Share", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
@@ -260,7 +293,9 @@ fun PersonDetailScreen(
             onCreateNewPerson = { newName ->
                 viewModel.renamePerson(personId, newName)
                 showMergeDialog = false
-            }
+            },
+            createFieldLabel = "Search person or rename current",
+            createButtonPrefix = "Rename to"
         )
     }
 
@@ -271,7 +306,7 @@ fun PersonDetailScreen(
             onDismiss = { showSplitDialog = false },
             onConfirm = { newName ->
                 viewModel.splitMediaFacesToNewPerson(
-                    mediaIds = selectedIds,
+                    mediaIds = effectiveSelectedIds,
                     oldPersonId = personId,
                     newName = newName.takeIf { it.isNotBlank() }
                 )

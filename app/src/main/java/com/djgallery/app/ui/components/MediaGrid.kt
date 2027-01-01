@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -108,7 +110,7 @@ fun DateGroupedMediaGrid(
     val showScrubber by remember(totalItems) {
         derivedStateOf { totalItems > 45 }
     }
-    val scrollFraction by remember {
+    val scrollFraction by remember(totalItems) {
         derivedStateOf {
             if (totalItems <= 1) 0f
             else {
@@ -134,9 +136,11 @@ fun DateGroupedMediaGrid(
         }
     }
 
-    // 2-finger pinch guard: never consumes 1-finger vertical scrolling
+    // 2-finger pinch guard: never consumes 1-finger vertical scrolling and won't restart mid-pinch
+    val latestColumns by androidx.compose.runtime.rememberUpdatedState(columns)
+    val latestOnPinchColumnsChange by androidx.compose.runtime.rememberUpdatedState(onPinchColumnsChange)
     val pinchModifier = if (onPinchColumnsChange != null) {
-        Modifier.pointerInput(columns) {
+        Modifier.pointerInput(Unit) {
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false)
                 var accum = 1f
@@ -148,11 +152,12 @@ fun DateGroupedMediaGrid(
                         val zoom = event.calculateZoom()
                         if (zoom != 1f) {
                             accum *= zoom
-                            if (accum > 1.28f && columns > 3) {
-                                onPinchColumnsChange(columns - 1)
+                            val curCols = latestColumns
+                            if (accum > 1.28f && curCols > 3) {
+                                latestOnPinchColumnsChange?.invoke(curCols - 1)
                                 accum = 1f
-                            } else if (accum < 0.78f && columns < 5) {
-                                onPinchColumnsChange(columns + 1)
+                            } else if (accum < 0.78f && curCols < 5) {
+                                latestOnPinchColumnsChange?.invoke(curCols + 1)
                                 accum = 1f
                             }
                             event.changes.forEach { it.consume() }
@@ -244,6 +249,9 @@ fun DateGroupedMediaGrid(
 
         // Samsung-style draggable fast-scroll thumb + floating date bubble
         if (showScrubber) {
+            val density = LocalDensity.current
+            val minBubbleY = with(density) { 8.dp.roundToPx() }
+            val bubbleReservePx = with(density) { 48.dp.toPx() }
             if (isScrubbing && activeBubbleText.isNotEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
@@ -254,10 +262,13 @@ fun DateGroupedMediaGrid(
                         .offset {
                             IntOffset(
                                 x = 0,
-                                y = thumbOffsetY.coerceIn(16, (trackHeightPx - 120f).roundToInt().coerceAtLeast(16))
+                                y = thumbOffsetY.coerceIn(
+                                    minBubbleY,
+                                    (trackHeightPx - bubbleReservePx).roundToInt().coerceAtLeast(minBubbleY)
+                                )
                             )
                         }
-                        .padding(end = 36.dp)
+                        .padding(end = 44.dp)
                 ) {
                     Text(
                         text = activeBubbleText,
@@ -273,19 +284,21 @@ fun DateGroupedMediaGrid(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .width(28.dp)
-                    .pointerInput(entries.size, usableTrackPx) {
+                    .padding(bottom = contentPadding.calculateBottomPadding())
+                    .width(44.dp)
+                    .systemGestureExclusion()
+                    .pointerInput(entries.size, usableTrackPx, thumbHeightPx) {
                         detectVerticalDragGestures(
                             onDragStart = { offset ->
                                 isScrubbing = true
-                                val frac = (offset.y / trackHeightPx).coerceIn(0f, 1f)
+                                val frac = ((offset.y - thumbHeightPx * 0.5f) / usableTrackPx).coerceIn(0f, 1f)
                                 scrubFraction = frac
                                 val idx = (frac * (entries.size - 1)).roundToInt().coerceIn(0, entries.lastIndex)
                                 scope.launch { gridState.scrollToItem(idx) }
                             },
                             onVerticalDrag = { change, _ ->
                                 change.consume()
-                                val frac = (change.position.y / trackHeightPx).coerceIn(0f, 1f)
+                                val frac = ((change.position.y - thumbHeightPx * 0.5f) / usableTrackPx).coerceIn(0f, 1f)
                                 scrubFraction = frac
                                 val idx = (frac * (entries.size - 1)).roundToInt().coerceIn(0, entries.lastIndex)
                                 scope.launch { gridState.scrollToItem(idx) }
@@ -364,12 +377,17 @@ fun MediaGridTile(
                     tint = Color.White,
                     modifier = Modifier.size(12.dp)
                 )
-                Text(
-                    text = formatDuration(media.durationMs),
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                if (media.durationMs > 0L) {
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text(
+                        text = formatDuration(media.durationMs),
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
 

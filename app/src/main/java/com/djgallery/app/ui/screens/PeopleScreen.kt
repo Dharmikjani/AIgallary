@@ -1,10 +1,12 @@
 package com.djgallery.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,9 +20,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items as lazyListItems
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -138,7 +143,8 @@ fun PeopleScreen(
     onRetryZeroFaces: () -> Unit = {},
     onOpenDuplicates: () -> Unit = {},
     onBulkPairAction: (Boolean, List<Pair<Long, Long>>) -> Unit = { _, _ -> },
-    onUndoLastMerge: () -> Unit = {}
+    onUndoLastMerge: () -> Unit = {},
+    onClearLastScanError: () -> Unit = {}
 ) {
     var selectedPersonIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var selectedPersonCache by remember { mutableStateOf<Map<Long, PersonSummaryRow>>(emptyMap()) }
@@ -148,9 +154,14 @@ fun PeopleScreen(
     var showSamePhotoSheet by remember { mutableStateOf(false) }
     var showSmartPairDialog by remember { mutableStateOf(false) }
     var showDuplicatesSheet by remember { mutableStateOf(false) }
-    var pairIdx by remember { mutableStateOf(0) }
+    var skippedPairKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     val mergeMode = selectedPersonIds.isNotEmpty()
     val context = LocalContext.current
+
+    BackHandler(enabled = mergeMode) {
+        selectedPersonIds = emptySet()
+        selectedPersonCache = emptyMap()
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -239,7 +250,7 @@ fun PeopleScreen(
                             showSamePhotoSheet = true
                         },
                         onOpenSmartPair = {
-                            pairIdx = 0
+                            skippedPairKeys = emptySet()
                             onOpenSmartPairReview()
                             showSmartPairDialog = true
                         },
@@ -251,7 +262,8 @@ fun PeopleScreen(
                         },
                         onOpenNoFaces = onOpenNoFaces,
                         onRetryZeroFaces = onRetryZeroFaces,
-                        onUndoLastMerge = onUndoLastMerge
+                        onUndoLastMerge = onUndoLastMerge,
+                        onClearLastScanError = onClearLastScanError
                     )
                 }
 
@@ -268,7 +280,7 @@ fun PeopleScreen(
                                 }
                             }
                         },
-                        placeholder = { Text("Search named people...") },
+                        placeholder = { Text("Search people...") },
                         shape = RoundedCornerShape(18.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -377,6 +389,17 @@ fun PeopleScreen(
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(showMergeTargetDialog, selectedPersonIds, people) {
+        if (showMergeTargetDialog) {
+            val chosen = selectedPersonIds.mapNotNull { id ->
+                people.firstOrNull { it.personId == id } ?: selectedPersonCache[id]
+            }
+            if (chosen.size < 2) {
+                showMergeTargetDialog = false
+            }
+        }
+    }
+
     if (showMergeTargetDialog) {
         val chosen = selectedPersonIds.mapNotNull { id ->
             people.firstOrNull { it.personId == id } ?: selectedPersonCache[id]
@@ -393,8 +416,6 @@ fun PeopleScreen(
                     onMergePeople(sources, targetId)
                 }
             )
-        } else {
-            showMergeTargetDialog = false
         }
     }
 
@@ -426,6 +447,7 @@ fun PeopleScreen(
                 Text("Same-Photo Duplicate People", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text(
                     text = if (samePhotoDuplicates.isEmpty()) "No same-photo duplicates found!"
+                    else if (samePhotoDuplicates.size > 20) "Showing 20 of ${samePhotoDuplicates.size} photo(s) with 2+ faces grouped as the same person."
                     else "${samePhotoDuplicates.size} photo(s) have 2+ faces grouped as the same person.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -462,7 +484,7 @@ fun PeopleScreen(
     }
 
     if (showSmartPairDialog) {
-        val current = smartPairQueue.getOrNull(pairIdx)
+        val current = smartPairQueue.firstOrNull { "${it.personA}_${it.personB}" !in skippedPairKeys }
         AlertDialog(
             onDismissRequest = { showSmartPairDialog = false },
             title = { Text("Are these the same person?") },
@@ -481,12 +503,18 @@ fun PeopleScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                         Row(
-                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 AsyncImage(
-                                    model = current.coverUriA,
+                                    model = ImageRequest.Builder(context)
+                                        .data(current.coverUriA)
+                                        .size(220)
+                                        .build(),
                                     contentDescription = current.nameA,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.size(84.dp).clip(CircleShape)
@@ -494,9 +522,15 @@ fun PeopleScreen(
                                 Text(current.nameA, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("${current.countA} faces", style = MaterialTheme.typography.labelSmall)
                             }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 AsyncImage(
-                                    model = current.coverUriB,
+                                    model = ImageRequest.Builder(context)
+                                        .data(current.coverUriB)
+                                        .size(220)
+                                        .build(),
                                     contentDescription = current.nameB,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.size(84.dp).clip(CircleShape)
@@ -514,7 +548,10 @@ fun PeopleScreen(
                         Text("Yes, Same")
                     }
                 } else {
-                    Button(onClick = { showSmartPairDialog = false }) { Text("Done") }
+                    Button(onClick = {
+                        skippedPairKeys = emptySet()
+                        showSmartPairDialog = false
+                    }) { Text("Done") }
                 }
             },
             dismissButton = {
@@ -523,7 +560,9 @@ fun PeopleScreen(
                         TextButton(onClick = { onRejectSmartPair(current.personA, current.personB) }) {
                             Text("Different")
                         }
-                        TextButton(onClick = { pairIdx++ }) {
+                        TextButton(onClick = {
+                            skippedPairKeys = skippedPairKeys + "${current.personA}_${current.personB}"
+                        }) {
                             Text("Skip")
                         }
                     }
@@ -590,7 +629,13 @@ fun PeopleScreen(
                                     }
                             ) {
                                 if (p.coverUri != null) {
-                                    val crop = remember(p.coverUri, p.coverLeftNorm, p.coverTopNorm) {
+                                    val crop = remember(
+                                        p.coverUri,
+                                        p.coverLeftNorm,
+                                        p.coverTopNorm,
+                                        p.coverRightNorm,
+                                        p.coverBottomNorm
+                                    ) {
                                         val l = p.coverLeftNorm
                                         val t = p.coverTopNorm
                                         val r = p.coverRightNorm
@@ -764,7 +809,8 @@ private fun OfflineAiStatusCard(
     onOpenDuplicates: () -> Unit = {},
     onOpenNoFaces: () -> Unit = {},
     onRetryZeroFaces: () -> Unit = {},
-    onUndoLastMerge: () -> Unit = {}
+    onUndoLastMerge: () -> Unit = {},
+    onClearLastScanError: () -> Unit = {}
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -808,11 +854,28 @@ private fun OfflineAiStatusCard(
                     )
                     val err = settings.lastScanError
                     if (!err.isNullOrBlank()) {
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = onClearLastScanError,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     } else if (progress.errorImages > 0) {
                         Text(
                             text = "${progress.errorImages} unreadable files skipped",
@@ -888,16 +951,29 @@ private fun OfflineAiStatusCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                StrictnessLevel.entries.forEach { level ->
-                    FilterChip(
-                        selected = settings.strictness == level,
-                        onClick = { onStrictnessChange(level) },
-                        label = { Text(level.label) }
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    StrictnessLevel.entries.forEach { level ->
+                        FilterChip(
+                            selected = settings.strictness == level,
+                            onClick = { onStrictnessChange(level) },
+                            label = { Text(level.label) }
+                        )
+                    }
                 }
-                Spacer(modifier = Modifier.weight(1f))
                 IconButton(onClick = onRecluster, enabled = !isReclustering) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Re-cluster with selected strictness")
+                    if (isReclustering) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    } else {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Re-cluster with selected strictness")
+                    }
                 }
             }
 
@@ -1036,7 +1112,10 @@ private fun ScanSetupDialog(
         onDismissRequest = onDismiss,
         title = { Text("Choose Face Scan Settings") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 Text(
                     text = "Each recognizer keeps an isolated vector space so embeddings never mix.",
                     style = MaterialTheme.typography.bodySmall,
@@ -1371,20 +1450,19 @@ private fun DuplicatePeopleSheet(
                 }
             } else if (filtered.isEmpty()) {
                 Text(
-                    text = "No duplicate cluster pairs found at ${(minSimFilter * 100).toInt()}%+ similarity!",
+                    text = "No duplicate cluster pairs found at ${(minSimFilter * 100).toInt()}%+ similarity (checking people with 5+ photos).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 24.dp)
                 )
             } else {
-                Column(
+                LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(380.dp)
-                        .verticalScroll(rememberScrollState())
+                        .heightIn(max = 380.dp)
                 ) {
-                    filtered.forEach { pair ->
+                    lazyListItems(filtered, key = { "${it.personA}_${it.personB}" }) { pair ->
                         val key = "${pair.personA}_${pair.personB}"
                         val isChecked = key in selectedKeys
                         Surface(
@@ -1404,15 +1482,29 @@ private fun DuplicatePeopleSheet(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = isChecked,
+                                            onCheckedChange = { checked ->
+                                                selectedKeys = if (checked) selectedKeys + key else selectedKeys - key
+                                            }
+                                        )
+                                        Text(
+                                            text = "${(pair.similarity * 100).toInt()}% match",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Checkbox(
-                                        checked = isChecked,
-                                        onCheckedChange = { checked ->
-                                            selectedKeys = if (checked) selectedKeys + key else selectedKeys - key
-                                        }
-                                    )
                                     DuplicateAvatar(uri = pair.coverUriA, crop = pair.coverCropA, context = context)
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
@@ -1423,13 +1515,8 @@ private fun DuplicatePeopleSheet(
                                         )
                                         Text("${pair.photoCountA} photos", style = MaterialTheme.typography.labelSmall)
                                     }
-                                    Text(
-                                        text = "${(pair.similarity * 100).toInt()}%",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Column(horizontalAlignment = Alignment.End, modifier = Modifier.weight(1f)) {
+                                    DuplicateAvatar(uri = pair.coverUriB, crop = pair.coverCropB, context = context)
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = pair.nameB,
                                             style = MaterialTheme.typography.labelLarge,
@@ -1438,7 +1525,6 @@ private fun DuplicatePeopleSheet(
                                         )
                                         Text("${pair.photoCountB} photos", style = MaterialTheme.typography.labelSmall)
                                     }
-                                    DuplicateAvatar(uri = pair.coverUriB, crop = pair.coverCropB, context = context)
                                 }
 
                                 if (pair.clashCount > 0) {
@@ -1478,7 +1564,8 @@ private fun DuplicateAvatar(
             .background(MaterialTheme.colorScheme.surface)
     ) {
         if (uri != null) {
-            val transforms = remember(uri, crop) {
+            val cropKey = remember(crop) { crop?.contentHashCode() ?: 0 }
+            val transforms = remember(uri, cropKey) {
                 if (crop != null && crop.size == 4) {
                     listOf(FaceCropTransformation(crop[0], crop[1], crop[2], crop[3]))
                 } else emptyList()

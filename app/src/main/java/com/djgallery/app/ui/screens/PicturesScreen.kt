@@ -213,7 +213,7 @@ fun PicturesScreen(
                         onMediaLongClick = onToggleSelect,
                         onToggleDaySelection = onToggleDaySelection,
                         onPinchColumnsChange = onChangeColumns,
-                        contentPadding = PaddingValues(bottom = if (selectionMode) 84.dp else 12.dp),
+                        contentPadding = PaddingValues(bottom = if (selectionMode) 108.dp else 12.dp),
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -227,29 +227,53 @@ fun PicturesScreen(
                     color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp)
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        IconButton(onClick = onFavoriteSelected) {
-                            Icon(Icons.Filled.FavoriteBorder, contentDescription = "Favorite")
+                        androidx.compose.material3.TextButton(
+                            onClick = onFavoriteSelected,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Filled.FavoriteBorder, contentDescription = "Favorite")
+                                Text("Favorite", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
-                        IconButton(onClick = onCopyToAlbumSelected) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy to album")
+                        androidx.compose.material3.TextButton(
+                            onClick = onCopyToAlbumSelected,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy to album")
+                                Text("Copy", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
-                        IconButton(onClick = onShareSelected) {
-                            Icon(Icons.Filled.Share, contentDescription = "Share")
+                        androidx.compose.material3.TextButton(
+                            onClick = onShareSelected,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Filled.Share, contentDescription = "Share")
+                                Text("Share", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
-                        IconButton(onClick = onTrashSelected) {
-                            Icon(
-                                Icons.Filled.DeleteOutline,
-                                contentDescription = "Move to Trash",
-                                tint = MaterialTheme.colorScheme.error
-                            )
+                        androidx.compose.material3.TextButton(
+                            onClick = onTrashSelected,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    Icons.Filled.DeleteOutline,
+                                    contentDescription = "Move to Trash",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                                Text("Trash", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }

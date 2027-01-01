@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -35,8 +36,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallSplit
@@ -114,6 +117,7 @@ import com.djgallery.app.data.local.PersonSummaryRow
 import com.djgallery.app.data.media.ExifReader
 import com.djgallery.app.data.media.MediaExifDetails
 import com.djgallery.app.ui.GalleryViewModel
+import com.djgallery.app.ui.components.FaceCropTransformation
 import com.djgallery.app.ui.theme.OneUiBlue
 import com.djgallery.app.ui.theme.OneUiGreen
 import com.djgallery.app.ui.theme.OneUiHeart
@@ -167,9 +171,23 @@ fun ViewerScreen(
     var showSplitFaceDialogForFace by remember { mutableStateOf<FaceWithPersonRow?>(null) }
     var showRenamePersonDialog by remember { mutableStateOf<Pair<Long, String?>?>(null) }
 
+    var lastPageWasVideo by remember { mutableStateOf(mediaList.getOrNull(pagerState.currentPage)?.isVideo == true) }
+
+    val dateFormatter = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+
+    androidx.activity.compose.BackHandler(enabled = manualDrawMode) {
+        manualDrawMode = false
+    }
+
     LaunchedEffect(pagerState.currentPage) {
         manualDrawMode = false
         isCurrentZoomed = false
+        viewRotationDeg = 0f
+        val curIsVideo = mediaList.getOrNull(pagerState.currentPage)?.isVideo == true
+        if (lastPageWasVideo && !curIsVideo) {
+            showChrome = true
+        }
+        lastPageWasVideo = curIsVideo
     }
 
     Box(
@@ -189,7 +207,8 @@ fun ViewerScreen(
                     media = item,
                     faces = if (page == pagerState.currentPage) faces else emptyList(),
                     isActivePage = page == pagerState.currentPage,
-                    showChrome = showChrome
+                    showChrome = showChrome,
+                    onChromeToggle = { visible -> showChrome = visible }
                 )
             } else {
                 PhotoViewerPage(
@@ -235,8 +254,7 @@ fun ViewerScreen(
                     }
                     Column {
                         Text(
-                            text = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
-                                .format(Date(currentMedia.dateTakenMs)),
+                            text = dateFormatter.format(Date(currentMedia.dateTakenMs)),
                             color = Color.White,
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
@@ -245,7 +263,9 @@ fun ViewerScreen(
                         Text(
                             text = "${currentMedia.bucketName} • ${pagerState.currentPage + 1}/${mediaList.size}",
                             color = Color.White.copy(alpha = 0.72f),
-                            style = MaterialTheme.typography.labelMedium
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -274,6 +294,14 @@ fun ViewerScreen(
                                 showFacesOverlay = !showFacesOverlay
                                 if (!showFacesOverlay) manualDrawMode = false
                             },
+                            colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                                containerColor = Color.Black.copy(alpha = 0.65f),
+                                labelColor = Color.White,
+                                iconColor = Color.White,
+                                selectedContainerColor = OneUiBlue,
+                                selectedLabelColor = Color.White,
+                                selectedLeadingIconColor = Color.White
+                            ),
                             label = {
                                 Text(
                                     text = if (faces.isEmpty()) "Faces" else "Faces (${faces.size})",
@@ -288,6 +316,14 @@ fun ViewerScreen(
                             FilterChip(
                                 selected = manualDrawMode,
                                 onClick = { manualDrawMode = !manualDrawMode },
+                                colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                                    containerColor = Color.Black.copy(alpha = 0.65f),
+                                    labelColor = Color.White,
+                                    iconColor = Color.White,
+                                    selectedContainerColor = OneUiBlue,
+                                    selectedLabelColor = Color.White,
+                                    selectedLeadingIconColor = Color.White
+                                ),
                                 label = { Text("Tag", fontSize = 12.sp) },
                                 leadingIcon = {
                                     Icon(Icons.Filled.AddBox, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -317,15 +353,17 @@ fun ViewerScreen(
                         color = Color.White,
                         style = MaterialTheme.typography.labelMedium
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clickable { manualDrawMode = false }
-                    )
+                    IconButton(
+                        onClick = { manualDrawMode = false },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Cancel",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
@@ -383,6 +421,7 @@ fun ViewerScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp)
             ) {
@@ -454,20 +493,50 @@ fun ViewerScreen(
     // Face Action Bottom Sheet
     selectedFaceForSheet?.let { face ->
         ModalBottomSheet(onDismissRequest = { selectedFaceForSheet = null }) {
-            Column(modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
-                Text(
-                    text = face.personName ?: "Unnamed Person",
-                    style = MaterialTheme.typography.titleLarge,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
-                )
-                Text(
-                    text = if (face.isManualBox) "Manually tagged face"
-                    else if (face.assignmentSource == FaceEntity.SOURCE_USER_CONFIRMED) "User confirmed • Quality ${(face.qualityScore * 100).toInt()}%"
-                    else "Confidence ${(face.detScore * 100).toInt()}% • Quality ${(face.qualityScore * 100).toInt()}%",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
-                )
+                ) {
+                    val sheetCtx = LocalContext.current
+                    val sheetCrop = remember(face.faceId, face.leftNorm, face.topNorm, face.rightNorm, face.bottomNorm) {
+                        listOf(FaceCropTransformation(face.leftNorm, face.topNorm, face.rightNorm, face.bottomNorm))
+                    }
+                    AsyncImage(
+                        model = ImageRequest.Builder(sheetCtx)
+                            .data(currentMedia.contentUri)
+                            .size(180)
+                            .transformations(sheetCrop)
+                            .build(),
+                        contentDescription = face.personName ?: "Face",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = face.personName ?: "Unnamed Person",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (face.isManualBox) "Manually tagged face"
+                            else if (face.assignmentSource == FaceEntity.SOURCE_USER_CONFIRMED) "User confirmed • Quality ${(face.qualityScore * 100).toInt()}%"
+                            else "Confidence ${(face.detScore * 100).toInt()}% • Quality ${(face.qualityScore * 100).toInt()}%",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
                 face.personId?.let { pid ->
@@ -673,6 +742,11 @@ private fun PhotoViewerPage(
             // so HorizontalPager swipes smoothly between photos!
             .pointerInput(media.mediaStoreId, manualDrawMode) {
                 if (!manualDrawMode) {
+                    val slopPx = 12.dp.toPx()
+                    val dismissDownPx = 80.dp.toPx()
+                    val detailsUpPx = 64.dp.toPx()
+                    val maxUpDragPx = 100.dp.toPx()
+                    val maxDownDragPx = 160.dp.toPx()
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
                         var verticalAccum = 0f
@@ -685,8 +759,8 @@ private fun PhotoViewerPage(
                             if (pressedCount == 0) {
                                 if (isVerticalDismiss) {
                                     when {
-                                        dismissDragY > 180f -> onSwipeDownClose()
-                                        dismissDragY < -140f -> onSwipeUpDetails()
+                                        dismissDragY > dismissDownPx -> onSwipeDownClose()
+                                        dismissDragY < -detailsUpPx -> onSwipeUpDetails()
                                     }
                                     dismissDragY = 0f
                                 }
@@ -725,13 +799,13 @@ private fun PhotoViewerPage(
                                 verticalAccum += panChange.y
                                 horizontalAccum += panChange.x
                                 if (!isVerticalDismiss &&
-                                    abs(verticalAccum) > 28f &&
+                                    abs(verticalAccum) > slopPx &&
                                     abs(verticalAccum) > abs(horizontalAccum) * 1.4f
                                 ) {
                                     isVerticalDismiss = true
                                 }
                                 if (isVerticalDismiss) {
-                                    dismissDragY = (dismissDragY + panChange.y).coerceIn(-220f, 360f)
+                                    dismissDragY = (dismissDragY + panChange.y).coerceIn(-maxUpDragPx, maxDownDragPx)
                                     event.changes.forEach { it.consume() }
                                 }
                                 // Otherwise: DO NOT consume! HorizontalPager receives swipe cleanly.
@@ -903,22 +977,46 @@ private fun VideoViewerPage(
     media: MediaEntity,
     faces: List<FaceWithPersonRow>,
     isActivePage: Boolean,
-    showChrome: Boolean
+    showChrome: Boolean,
+    onChromeToggle: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     var muted by remember(media.mediaStoreId) { mutableStateOf(false) }
     val player = remember(media.mediaStoreId) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(media.contentUri))
-            prepare()
         }
     }
 
     LaunchedEffect(isActivePage) {
-        player.playWhenReady = isActivePage
+        if (isActivePage) {
+            if (player.playbackState == androidx.media3.common.Player.STATE_IDLE) {
+                player.prepare()
+            }
+            player.playWhenReady = true
+        } else {
+            player.playWhenReady = false
+            player.pause()
+        }
     }
     LaunchedEffect(muted) {
         player.volume = if (muted) 0f else 1f
+    }
+
+    DisposableEffect(lifecycleOwner, player, isActivePage) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE,
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> player.pause()
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    if (isActivePage) player.playWhenReady = true
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(media.mediaStoreId) {
@@ -936,24 +1034,35 @@ private fun VideoViewerPage(
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = true
+                    setControllerVisibilityListener(
+                        PlayerView.ControllerVisibilityListener { visibility ->
+                            onChromeToggle(visibility == android.view.View.VISIBLE)
+                        }
+                    )
                 }
             },
             modifier = Modifier.fillMaxSize()
         )
-        Surface(
-            color = Color.Black.copy(alpha = 0.56f),
-            shape = CircleShape,
+        AnimatedVisibility(
+            visible = showChrome,
+            enter = fadeIn(),
+            exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
                 .padding(top = 64.dp, end = 16.dp)
         ) {
-            IconButton(onClick = { muted = !muted }) {
-                Icon(
-                    imageVector = if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                    contentDescription = if (muted) "Unmute" else "Mute",
-                    tint = Color.White
-                )
+            Surface(
+                color = Color.Black.copy(alpha = 0.56f),
+                shape = CircleShape
+            ) {
+                IconButton(onClick = { muted = !muted }) {
+                    Icon(
+                        imageVector = if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = if (muted) "Unmute" else "Mute",
+                        tint = Color.White
+                    )
+                }
             }
         }
 
@@ -979,6 +1088,11 @@ private fun VideoViewerPage(
                             player.seekTo(tsMs)
                             player.playWhenReady = true
                         },
+                        colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                            containerColor = Color.Black.copy(alpha = 0.68f),
+                            labelColor = Color.White,
+                            iconColor = Color.White
+                        ),
                         label = {
                             Text(
                                 text = "$labelName • ${formatVideoTimestamp(tsMs)}",
@@ -1086,20 +1200,27 @@ fun RenameFileDialog(
 @Composable
 fun CopyToAlbumDialog(
     albumNames: List<String>,
+    itemCount: Int = 1,
     onDismiss: () -> Unit,
     onSelectAlbum: (String) -> Unit
 ) {
     var customName by remember { mutableStateOf("") }
+    val titleText = if (itemCount <= 1) "Copy to Album" else "Copy $itemCount items to Album"
+    val filteredAlbums = remember(albumNames, customName) {
+        val q = customName.trim()
+        val distinct = albumNames.distinct()
+        if (q.isEmpty()) distinct else distinct.filter { it.contains(q, ignoreCase = true) }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Copy to Album") },
+        title = { Text(titleText) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = customName,
                     onValueChange = { customName = it },
                     singleLine = true,
-                    label = { Text("New album name") },
+                    label = { Text("Search or new album name") },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (customName.trim().isNotEmpty()) {
@@ -1110,8 +1231,8 @@ fun CopyToAlbumDialog(
                         Text("Copy to \"${customName.trim()}\"")
                     }
                 }
-                LazyColumn(modifier = Modifier.height(180.dp)) {
-                    items(albumNames.distinct()) { name ->
+                LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                    items(filteredAlbums) { name ->
                         Text(
                             text = name,
                             style = MaterialTheme.typography.bodyLarge,
@@ -1138,9 +1259,15 @@ fun AssignPersonDialog(
     persons: List<PersonSummaryRow>,
     onDismiss: () -> Unit,
     onSelectPerson: (Long) -> Unit,
-    onCreateNewPerson: (String) -> Unit
+    onCreateNewPerson: (String) -> Unit,
+    createFieldLabel: String = "Or create new person name",
+    createButtonPrefix: String = "Create"
 ) {
     var newName by remember { mutableStateOf("") }
+    val filteredPersons = remember(persons, newName) {
+        val q = newName.trim()
+        if (q.isEmpty()) persons else persons.filter { (it.name ?: "Unnamed").contains(q, ignoreCase = true) }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -1150,7 +1277,7 @@ fun AssignPersonDialog(
                     value = newName,
                     onValueChange = { newName = it },
                     singleLine = true,
-                    label = { Text("Or create new person name") },
+                    label = { Text(createFieldLabel) },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (newName.trim().isNotEmpty()) {
@@ -1158,11 +1285,11 @@ fun AssignPersonDialog(
                         onClick = { onCreateNewPerson(newName.trim()) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Create \"${newName.trim()}\"")
+                        Text("$createButtonPrefix \"${newName.trim()}\"")
                     }
                 }
                 LazyColumn(modifier = Modifier.height(220.dp)) {
-                    items(persons, key = { it.personId }) { p ->
+                    items(filteredPersons, key = { it.personId }) { p ->
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier

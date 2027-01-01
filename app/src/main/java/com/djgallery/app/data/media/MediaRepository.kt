@@ -153,10 +153,15 @@ class MediaRepository(
     }
 
     /**
-     * Safely copies an image/video into `Pictures/<albumName>` (or `Movies/<albumName>`) without
-     * modifying or deleting the original file.
+     * Safely copies an image/video into an existing album's real relative path (when compatible
+     * with Scoped Storage) or `Pictures/<albumName>` / `Movies/<albumName>` without modifying or
+     * deleting the original file.
      */
-    suspend fun copyMediaToAlbum(item: MediaEntity, albumName: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun copyMediaToAlbum(
+        item: MediaEntity,
+        albumName: String,
+        targetRelativePath: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
         try {
             val safeAlbum = albumName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
             if (safeAlbum.isEmpty()) return@withContext false
@@ -166,11 +171,26 @@ class MediaRepository(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             }
             val rootDir = if (item.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+            val cleanedTarget = targetRelativePath?.trim()?.trim('/')
+            val relPath = if (!cleanedTarget.isNullOrBlank()) {
+                val allowedForVideo = cleanedTarget.startsWith("${Environment.DIRECTORY_MOVIES}/") ||
+                    cleanedTarget == Environment.DIRECTORY_MOVIES ||
+                    cleanedTarget.startsWith("${Environment.DIRECTORY_DCIM}/") ||
+                    cleanedTarget == Environment.DIRECTORY_DCIM
+                val allowedForImage = cleanedTarget.startsWith("${Environment.DIRECTORY_PICTURES}/") ||
+                    cleanedTarget == Environment.DIRECTORY_PICTURES ||
+                    cleanedTarget.startsWith("${Environment.DIRECTORY_DCIM}/") ||
+                    cleanedTarget == Environment.DIRECTORY_DCIM
+                val allowed = if (item.isVideo) allowedForVideo else allowedForImage
+                if (allowed) "$cleanedTarget/" else "$rootDir/$safeAlbum"
+            } else {
+                "$rootDir/$safeAlbum"
+            }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, item.displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$rootDir/$safeAlbum")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
             }

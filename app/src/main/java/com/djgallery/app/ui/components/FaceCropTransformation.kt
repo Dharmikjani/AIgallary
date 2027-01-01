@@ -22,7 +22,7 @@ class FaceCropTransformation(
 ) : Transformation {
 
     override val cacheKey: String =
-        "face_crop_${(leftNorm * 1000).toInt()}_${(topNorm * 1000).toInt()}_${(rightNorm * 1000).toInt()}_${(bottomNorm * 1000).toInt()}"
+        "face_crop_${(leftNorm * 1000).toInt()}_${(topNorm * 1000).toInt()}_${(rightNorm * 1000).toInt()}_${(bottomNorm * 1000).toInt()}_${(paddingFactor * 1000).toInt()}"
 
     override suspend fun transform(input: Bitmap, size: Size): Bitmap {
         val w = input.width
@@ -34,13 +34,13 @@ class FaceCropTransformation(
         val cx = ((leftNorm + rightNorm) * 0.5f) * w
         val cy = ((topNorm + bottomNorm) * 0.5f) * h - boxH * 0.04f
 
-        val cropSide = max(boxW, boxH) * (1f + paddingFactor * 2f)
+        val cropSide = min(max(boxW, boxH) * (1f + paddingFactor * 2f), min(w, h).toFloat()).coerceAtLeast(1f)
         val half = cropSide * 0.5f
 
-        val srcLeft = (cx - half).toInt().coerceIn(0, max(0, w - 2))
-        val srcTop = (cy - half).toInt().coerceIn(0, max(0, h - 2))
-        val srcRight = (cx + half).toInt().coerceIn(srcLeft + 1, w)
-        val srcBottom = (cy + half).toInt().coerceIn(srcTop + 1, h)
+        val srcLeft = (cx - half).coerceIn(0f, max(0f, w - cropSide)).toInt()
+        val srcTop = (cy - half).coerceIn(0f, max(0f, h - cropSide)).toInt()
+        val srcRight = (srcLeft + cropSide.toInt()).coerceIn(srcLeft + 1, w)
+        val srcBottom = (srcTop + cropSide.toInt()).coerceIn(srcTop + 1, h)
 
         val outSize = 256
         val output = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)

@@ -264,12 +264,20 @@ class FaceScanCoordinator(
 
                             if (processedCount % 5 == 0 || remainingCount == 0) {
                                 FaceScanForegroundService.renewWakeLockIfDue()
+                                val totalInRun = processedCount + remainingCount
+                                val pct = if (totalInRun > 0) (processedCount * 100) / totalInRun else 0
                                 val notifText = if (eta != null) {
-                                    "Scanned $processedCount • $totalNewFaces faces • $eta"
+                                    "$processedCount / $totalInRun ($pct%) • $totalNewFaces faces • $eta"
                                 } else {
-                                    "Scanned $processedCount • $totalNewFaces faces"
+                                    "$processedCount / $totalInRun ($pct%) • $totalNewFaces faces"
                                 }
-                                FaceScanForegroundService.updateNotification(context, notifText)
+                                FaceScanForegroundService.updateNotification(
+                                    context = context,
+                                    text = notifText,
+                                    processed = processedCount,
+                                    total = totalInRun,
+                                    indeterminate = false
+                                )
                             }
 
                             if (overheat.shouldStop) {
@@ -277,6 +285,12 @@ class FaceScanCoordinator(
                                 Log.w(TAG, msg)
                                 preferences.setLastScanError(msg)
                                 _statusMessage.value = "Stopped (over 45°C)"
+                                FaceScanForegroundService.postSummaryNotification(
+                                    context = context,
+                                    title = "Face scan stopped (over 45°C)",
+                                    text = msg,
+                                    showResumeAction = true
+                                )
                                 overheatStopped = true
                                 prefetchChannel.cancel()
                                 break
@@ -300,7 +314,11 @@ class FaceScanCoordinator(
                 if (totalNewFaces > 0 && !overheatStopped) {
                     val finalSettings = preferences.settings.value
                     _statusMessage.value = "Grouping faces..."
-                    FaceScanForegroundService.updateNotification(context, "Grouping detected faces...")
+                    FaceScanForegroundService.updateNotification(
+                        context = context,
+                        text = "Grouping detected faces...",
+                        indeterminate = true
+                    )
                     faceEngine.clusteringManager.reclusterAll(
                         strictness = finalSettings.strictness,
                         modelVersion = finalSettings.recognizerProfile.modelVersion
@@ -308,6 +326,12 @@ class FaceScanCoordinator(
                 }
                 if (!overheatStopped) {
                     _statusMessage.value = null
+                    FaceScanForegroundService.postSummaryNotification(
+                        context = context,
+                        title = "Face scan complete",
+                        text = "Checked $processedCount items • found $totalNewFaces faces",
+                        showResumeAction = false
+                    )
                 }
             } catch (ce: CancellationException) {
                 _statusMessage.value = "Paused"
@@ -316,6 +340,12 @@ class FaceScanCoordinator(
                 val msg = "Scan failed: ${t.message ?: t.javaClass.simpleName}"
                 Log.e(TAG, msg, t)
                 preferences.setLastScanError(msg)
+                FaceScanForegroundService.postSummaryNotification(
+                    context = context,
+                    title = "Face scan failed",
+                    text = msg,
+                    showResumeAction = true
+                )
                 _statusMessage.value = null
             } finally {
                 if (activeScanGeneration == myGen) {

@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,7 +56,8 @@ fun SimilarWrongFacesDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var selectedIds by remember(candidates) {
+    val candidateKey = remember(candidates) { candidates.map { it.faceId } }
+    var selectedIds by remember(candidateKey) {
         mutableStateOf(candidates.map { it.faceId }.toSet())
     }
 
@@ -118,6 +120,13 @@ fun SimilarWrongFacesDialog(
                                     contentDescription = "Similar face",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.BrokenImage,
+                                    contentDescription = "Unavailable photo",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.align(Alignment.Center)
                                 )
                             }
                             Surface(

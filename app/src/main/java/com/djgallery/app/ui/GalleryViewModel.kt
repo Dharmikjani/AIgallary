@@ -274,6 +274,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val s = settings.value
                 clustering.reclusterAll(s.strictness, s.recognizerProfile.modelVersion)
                 _statusBanner.value = "Re-clustered people with ${s.strictness.label} mode"
+            } catch (t: Throwable) {
+                _statusBanner.value = "Re-cluster failed: ${t.message ?: t.javaClass.simpleName}"
             } finally {
                 _isReclustering.value = false
             }
@@ -285,9 +287,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             scanCoordinator.pauseScan()
             app.database.mediaDao().resetAllFaceScans()
             scanCoordinator.startScan(forceImmediate = true)
-            _statusBanner.value = "Full offline face rescan started"
+            if (settings.value.lastScanError == null) {
+                _statusBanner.value = "Full offline face rescan started"
+            }
         }
     }
+
+    fun clearLastScanError() = prefs.setLastScanError(null)
 
     fun exportCurationToUri(targetUri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -768,6 +774,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun ignoreFace(faceId: Long) {
         viewModelScope.launch {
             clustering.ignoreFace(faceId)
+            _statusBanner.value = "Face box hidden"
         }
     }
 
@@ -909,15 +916,20 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun copyMediaToAlbum(items: List<MediaEntity>, albumName: String) {
+    fun copyMediaToAlbum(
+        items: List<MediaEntity>,
+        albumName: String,
+        targetRelativePath: String? = null
+    ) {
         viewModelScope.launch {
             var copiedCount = 0
             for (item in items) {
-                if (mediaRepo.copyMediaToAlbum(item, albumName)) copiedCount++
+                if (mediaRepo.copyMediaToAlbum(item, albumName, targetRelativePath)) copiedCount++
             }
             if (copiedCount > 0) {
                 mediaRepo.syncWithMediaStore()
-                _statusBanner.value = "Copied $copiedCount items to $albumName"
+                val unit = if (copiedCount == 1) "item" else "items"
+                _statusBanner.value = "Copied $copiedCount $unit to $albumName"
             } else {
                 _statusBanner.value = "Could not copy items"
             }

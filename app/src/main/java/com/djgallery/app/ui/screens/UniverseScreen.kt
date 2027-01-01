@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -265,6 +266,8 @@ fun UniverseScreen(
     var radarMediaId by remember { mutableStateOf<Long?>(null) }
     var selectedId by remember { mutableStateOf<Long?>(null) }
     var renameTarget by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    var pendingOutlierRemove by remember { mutableStateOf<Pair<Long, List<Long>>?>(null) }
+    var showGestureHint by remember { mutableStateOf(true) }
 
     // Camera state (static until user drags/pinches/taps!)
     var yaw by remember { mutableFloatStateOf(0.52f) }
@@ -276,7 +279,7 @@ fun UniverseScreen(
     var flyTarget by remember { mutableStateOf<Vec3?>(null) }
     var flyZoom by remember { mutableFloatStateOf(1.5f) }
     var canvasTick by remember { mutableIntStateOf(0) }
-    var lastHits by remember { mutableStateOf<List<ProjectedHit>>(emptyList()) }
+    val lastHitsRef = remember { java.util.concurrent.atomic.AtomicReference<List<ProjectedHit>>(emptyList()) }
 
     val spriteCache = remember(context) {
         UniverseSpriteCache(context) { canvasTick++ }
@@ -302,54 +305,98 @@ fun UniverseScreen(
         pitch = 0.24f
     }
 
+    androidx.activity.compose.BackHandler(
+        enabled = !isFullscreen && (selectedId != null || faceMode != FaceMode.COSMOS || photoMode != PhotoMode.COSMOS)
+    ) {
+        when {
+            selectedId != null -> {
+                selectedId = null
+                compareResult = null
+            }
+            domain == UniverseDomain.FACES && faceMode != FaceMode.COSMOS -> {
+                faceMode = FaceMode.COSMOS
+                outlierThreshOverride = null
+                resetCamera()
+            }
+            domain == UniverseDomain.PHOTOS && photoMode != PhotoMode.COSMOS -> {
+                photoMode = PhotoMode.COSMOS
+                compareResult = null
+                resetCamera()
+            }
+        }
+    }
+
+    var lastRefreshedNonce by remember { mutableIntStateOf(0) }
+
     // Load / compute active view off the main thread
     LaunchedEffect(reloadNonce, domain, faceMode, photoMode, usePcaLayout, photoFilter, radarIncludeFar, islandPersonId, radarFaceId, radarMediaId, dimX, dimY, dimZ) {
         loading = true
         errorMsg = null
         try {
+            val shouldForceRefresh = reloadNonce > lastRefreshedNonce
             val snap = withContext(Dispatchers.Default) {
-                viewModel.loadUniverseSnapshot(forceRefresh = reloadNonce > 0 && snapshot == null)
+                viewModel.loadUniverseSnapshot(forceRefresh = shouldForceRefresh)
             }
+            if (shouldForceRefresh) lastRefreshedNonce = reloadNonce
             snapshot = snap
             if (snap.faceCount == 0) {
                 loading = false
                 return@LaunchedEffect
             }
-            withContext(Dispatchers.Default) {
-                val layoutStr = if (usePcaLayout) "pca" else "umap"
-                when (domain) {
-                    UniverseDomain.FACES -> when (faceMode) {
-                        FaceMode.COSMOS -> {
-                            faceCosmos = UniverseEngine.buildFaceUniverse(snap, minPhotos = 2, maxPeople = 110, layout = layoutStr)
+            val layoutStr = if (usePcaLayout) "pca" else "umap"
+            when (domain) {
+                UniverseDomain.FACES -> when (faceMode) {
+                    FaceMode.COSMOS -> {
+                        val res = withContext(Dispatchers.Default) {
+                            UniverseEngine.buildFaceUniverse(snap, minPhotos = 2, maxPeople = 110, layout = layoutStr)
                         }
-                        FaceMode.ISLAND -> {
-                            val pid = islandPersonId ?: faceCosmos?.nodes?.firstOrNull()?.personId ?: snap.entries.firstOrNull { it.face.personId != null }?.face?.personId
-                            if (pid != null) {
-                                islandPersonId = pid
-                                faceIsland = UniverseEngine.buildFaceIsland(snap, pid)
+                        faceCosmos = res
+                    }
+                    FaceMode.ISLAND -> {
+                        val pid = islandPersonId ?: faceCosmos?.nodes?.firstOrNull()?.personId ?: snap.entries.firstOrNull { it.face.personId != null }?.face?.personId
+                        if (pid != null) {
+                            val res = withContext(Dispatchers.Default) {
+                                UniverseEngine.buildFaceIsland(snap, pid)
                             }
-                        }
-                        FaceMode.RAW_PCA -> {
-                            rawFaces = UniverseEngine.buildRawFacesSpace(snap, mode = "raw_pca", maxFaces = 340)
-                        }
-                        FaceMode.RAW_AXES -> {
-                            rawFaces = UniverseEngine.buildRawFacesSpace(snap, mode = "raw_axes", maxFaces = 340, dimX = dimX, dimY = dimY, dimZ = dimZ)
-                        }
-                        FaceMode.FACE_RADAR -> {
-                            val fid = radarFaceId ?: faceCosmos?.nodes?.firstOrNull()?.coverFaceRef?.faceId ?: snap.entries.first().face.faceId
-                            radarFaceId = fid
-                            faceRadar = UniverseEngine.buildFaceMetricRadar(snap, fid, limit = 110, includeFar = radarIncludeFar)
+                            if (islandPersonId != pid) islandPersonId = pid
+                            faceIsland = res
                         }
                     }
-                    UniverseDomain.PHOTOS -> when (photoMode) {
-                        PhotoMode.COSMOS -> {
-                            photoCosmos = UniverseEngine.buildPhotoCosmos(snap, maxPhotos = 100, groupFilter = photoFilter, layout = layoutStr)
+                    FaceMode.RAW_PCA -> {
+                        val res = withContext(Dispatchers.Default) {
+                            UniverseEngine.buildRawFacesSpace(snap, mode = "raw_pca", maxFaces = 340)
                         }
-                        PhotoMode.RADAR -> {
-                            val mid = radarMediaId ?: photoCosmos?.nodes?.firstOrNull()?.mediaStoreId ?: snap.entries.first().media.mediaStoreId
-                            radarMediaId = mid
-                            photoRadar = UniverseEngine.buildPhotoMetricRadar(snap, mid, limit = 80)
+                        rawFaces = res
+                    }
+                    FaceMode.RAW_AXES -> {
+                        val res = withContext(Dispatchers.Default) {
+                            UniverseEngine.buildRawFacesSpace(snap, mode = "raw_axes", maxFaces = 340, dimX = dimX, dimY = dimY, dimZ = dimZ)
                         }
+                        rawFaces = res
+                    }
+                    FaceMode.FACE_RADAR -> {
+                        val fid = radarFaceId ?: faceCosmos?.nodes?.firstOrNull()?.coverFaceRef?.faceId ?: snap.entries.first().face.faceId
+                        val res = withContext(Dispatchers.Default) {
+                            UniverseEngine.buildFaceMetricRadar(snap, fid, limit = 110, includeFar = radarIncludeFar)
+                        }
+                        if (radarFaceId != fid) radarFaceId = fid
+                        faceRadar = res
+                    }
+                }
+                UniverseDomain.PHOTOS -> when (photoMode) {
+                    PhotoMode.COSMOS -> {
+                        val res = withContext(Dispatchers.Default) {
+                            UniverseEngine.buildPhotoCosmos(snap, maxPhotos = 100, groupFilter = photoFilter, layout = layoutStr)
+                        }
+                        photoCosmos = res
+                    }
+                    PhotoMode.RADAR -> {
+                        val mid = radarMediaId ?: photoCosmos?.nodes?.firstOrNull()?.mediaStoreId ?: snap.entries.first().media.mediaStoreId
+                        val res = withContext(Dispatchers.Default) {
+                            UniverseEngine.buildPhotoMetricRadar(snap, mid, limit = 80)
+                        }
+                        if (radarMediaId != mid) radarMediaId = mid
+                        photoRadar = res
                     }
                 }
             }
@@ -426,12 +473,14 @@ fun UniverseScreen(
                             }
                         }
                     }
-                    .pointerInput(domain, faceMode, photoMode, lastHits) {
+                    .pointerInput(domain, faceMode, photoMode) {
+                        val minHitPx = 24.dp.toPx()
                         detectTapGestures(
                             onTap = { pos ->
-                                val hit = lastHits.asReversed().firstOrNull {
-                                    abs(pos.x - it.sx) <= max(28f, it.halfW + 10f) &&
-                                        abs(pos.y - it.sy) <= max(28f, it.halfH + 10f)
+                                showGestureHint = false
+                                val hit = lastHitsRef.get().asReversed().firstOrNull {
+                                    abs(pos.x - it.sx) <= max(minHitPx, it.halfW + 10f) &&
+                                        abs(pos.y - it.sy) <= max(minHitPx, it.halfH + 10f)
                                 }
                                 if (hit != null) {
                                     selectedId = hit.id
@@ -444,9 +493,10 @@ fun UniverseScreen(
                                 }
                             },
                             onDoubleTap = { pos ->
-                                val hit = lastHits.asReversed().firstOrNull {
-                                    abs(pos.x - it.sx) <= max(28f, it.halfW + 10f) &&
-                                        abs(pos.y - it.sy) <= max(28f, it.halfH + 10f)
+                                showGestureHint = false
+                                val hit = lastHitsRef.get().asReversed().firstOrNull {
+                                    abs(pos.x - it.sx) <= max(minHitPx, it.halfW + 10f) &&
+                                        abs(pos.y - it.sy) <= max(minHitPx, it.halfH + 10f)
                                 }
                                 if (hit == null) {
                                     resetCamera()
@@ -794,7 +844,7 @@ fun UniverseScreen(
                         }
                     }
                 }
-                lastHits = hits
+                lastHitsRef.set(hits)
             }
         }
 
@@ -817,6 +867,34 @@ fun UniverseScreen(
                 Text("No scanned faces yet", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp))
                 Text("Run a face scan from the People tab to populate your 3D Face & Photo Universe.", color = Color(0xFF94A3B8), fontSize = 13.sp)
+            }
+        } else {
+            val activeEmpty = when (domain) {
+                UniverseDomain.FACES -> when (faceMode) {
+                    FaceMode.COSMOS -> faceCosmos?.nodes?.isEmpty() == true
+                    FaceMode.ISLAND -> faceIsland == null
+                    FaceMode.RAW_PCA, FaceMode.RAW_AXES -> rawFaces?.faces?.isEmpty() == true
+                    FaceMode.FACE_RADAR -> faceRadar == null
+                }
+                UniverseDomain.PHOTOS -> when (photoMode) {
+                    PhotoMode.COSMOS -> photoCosmos?.nodes?.isEmpty() == true
+                    PhotoMode.RADAR -> photoRadar == null
+                }
+            }
+            if (activeEmpty) {
+                Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Nothing matches this filter", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Text("Switch filter or return to Cosmos to see more items.", color = Color(0xFF94A3B8), fontSize = 13.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = {
+                        photoFilter = "all"
+                        faceMode = FaceMode.COSMOS
+                        photoMode = PhotoMode.COSMOS
+                        selectedId = null
+                        resetCamera()
+                    }) { Text("Show All") }
+                }
             }
         }
 
@@ -875,7 +953,7 @@ fun UniverseScreen(
                         if (faceMode == FaceMode.FACE_RADAR) {
                             FilterChip(selected = radarIncludeFar, onClick = { radarIncludeFar = !radarIncludeFar }, label = { Text(if (radarIncludeFar) "Near+Far" else "Closest", fontSize = 11.5.sp) })
                         }
-                        if (faceMode == FaceMode.ISLAND) {
+                        if (faceMode != FaceMode.COSMOS) {
                             FilterChip(selected = false, onClick = { faceMode = FaceMode.COSMOS; selectedId = null; resetCamera() }, label = { Text("← Cosmos", fontSize = 11.5.sp) })
                         }
                     } else {
@@ -885,6 +963,9 @@ fun UniverseScreen(
                                 onClick = { photoMode = pm; selectedId = null; compareResult = null; resetCamera() },
                                 label = { Text(pm.label, fontSize = 11.5.sp) }
                             )
+                        }
+                        if (photoMode == PhotoMode.RADAR) {
+                            FilterChip(selected = false, onClick = { photoMode = PhotoMode.COSMOS; selectedId = null; compareResult = null; resetCamera() }, label = { Text("← Cosmos", fontSize = 11.5.sp) })
                         }
                         if (photoMode == PhotoMode.COSMOS) {
                             listOf("all" to "All", "solo" to "Solo", "duo" to "Duo", "group" to "Group", "video" to "Video").forEach { (k, lbl) ->
@@ -926,6 +1007,17 @@ fun UniverseScreen(
                             .padding(horizontal = 10.dp, vertical = 3.dp)
                     )
                 }
+                if (showGestureHint && !loading && errorMsg == null && (snapshot?.faceCount ?: 0) > 0) {
+                    Text(
+                        text = "Drag to orbit • Pinch to zoom • Double-tap to enter  ✕",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 10.5.sp,
+                        modifier = Modifier
+                            .background(Color(0x990F172A), RoundedCornerShape(999.dp))
+                            .clickable { showGestureHint = false }
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
             }
         } else {
             IconButton(
@@ -946,6 +1038,7 @@ fun UniverseScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 when {
@@ -1020,10 +1113,7 @@ fun UniverseScreen(
                                     Slider(value = outTh, onValueChange = { outlierThreshOverride = it }, valueRange = 0.15f..0.70f, modifier = Modifier.weight(1f))
                                     if (outIds.isNotEmpty()) {
                                         Button(
-                                            onClick = {
-                                                outIds.forEach { viewModel.rejectFaceFromPerson(it, isl.personId) }
-                                                reloadNonce++
-                                            },
+                                            onClick = { pendingOutlierRemove = isl.personId to outIds },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
                                         ) { Text("Remove ${outIds.size}", fontSize = 11.sp) }
                                     }
@@ -1169,6 +1259,28 @@ fun UniverseScreen(
                 }) { Text("Apply") }
             },
             dismissButton = { TextButton(onClick = { showAxesDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    pendingOutlierRemove?.let { (pid, outIds) ->
+        AlertDialog(
+            onDismissRequest = { pendingOutlierRemove = null },
+            title = { Text("Remove ${outIds.size} outliers?") },
+            text = { Text("These faces will be removed and blocked from this person in a single batch.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.rejectSimilarWrongFaces(outIds, pid)
+                        pendingOutlierRemove = null
+                        selectedId = null
+                        reloadNonce++
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) { Text("Remove ${outIds.size}") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingOutlierRemove = null }) { Text("Cancel") }
+            }
         )
     }
 

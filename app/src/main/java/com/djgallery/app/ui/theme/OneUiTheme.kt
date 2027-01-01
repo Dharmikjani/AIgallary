@@ -1,5 +1,6 @@
 package com.djgallery.app.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -8,11 +9,14 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.djgallery.app.data.prefs.ThemeMode
 
 val OneUiBlue = Color(0xFF3E82F7)
@@ -35,6 +39,7 @@ private val AmoledDarkColors = darkColorScheme(
     surfaceVariant = Color(0xFF1C1C22),
     onSurfaceVariant = Color(0xFFA0A4B2),
     outline = Color(0xFF2D2E38),
+    outlineVariant = Color(0xFF262834),
     error = Color(0xFFFF6B6B),
     onError = Color.Black
 )
@@ -53,6 +58,7 @@ private val CleanLightColors = lightColorScheme(
     surfaceVariant = Color(0xFFE9ECF2),
     onSurfaceVariant = Color(0xFF5A6070),
     outline = Color(0xFFD2D7E2),
+    outlineVariant = Color(0xFFDCE1EB),
     error = Color(0xFFDC2626),
     onError = Color.White
 )
@@ -106,6 +112,16 @@ fun DJGalleryTheme(
         ThemeMode.DARK -> true
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
     }
     MaterialTheme(
         colorScheme = if (dark) AmoledDarkColors else CleanLightColors,

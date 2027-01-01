@@ -7,7 +7,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,12 +69,13 @@ fun SearchScreen(
     onOpenPerson: (Long) -> Unit,
     onMediaClick: (List<MediaEntity>, MediaEntity) -> Unit
 ) {
-    var query by remember { mutableStateOf("") }
-    var debouncedQuery by remember { mutableStateOf("") }
-    var typeFilter by remember { mutableStateOf(SearchTypeFilter.ALL) }
+    var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf(query) }
+    var typeFilterName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(SearchTypeFilter.ALL.name) }
+    val typeFilter = SearchTypeFilter.entries.firstOrNull { it.name == typeFilterName } ?: SearchTypeFilter.ALL
     var filteredMedia by remember { mutableStateOf(allMedia) }
-
-    val dateFormatter = remember { SimpleDateFormat("dd MMMM yyyy EEE", Locale.getDefault()) }
+    var isFiltering by remember { mutableStateOf(false) }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(query) {
         if (query.isEmpty()) debouncedQuery = ""
@@ -87,23 +93,29 @@ fun SearchScreen(
 
     LaunchedEffect(allMedia, debouncedQuery, typeFilter) {
         val q = debouncedQuery.trim().lowercase()
-        filteredMedia = withContext(Dispatchers.Default) {
-            allMedia.filter { item ->
-                val typeOk = when (typeFilter) {
-                    SearchTypeFilter.ALL -> true
-                    SearchTypeFilter.PHOTOS -> !item.isVideo
-                    SearchTypeFilter.VIDEOS -> item.isVideo
-                    SearchTypeFilter.FAVORITES -> item.isFavorite
-                    SearchTypeFilter.CLUTTER -> MediaRepository.isClutterItem(item)
+        isFiltering = true
+        try {
+            filteredMedia = withContext(Dispatchers.Default) {
+                val localFormatter = SimpleDateFormat("dd MMMM yyyy EEE", Locale.getDefault())
+                allMedia.filter { item ->
+                    val typeOk = when (typeFilter) {
+                        SearchTypeFilter.ALL -> true
+                        SearchTypeFilter.PHOTOS -> !item.isVideo
+                        SearchTypeFilter.VIDEOS -> item.isVideo
+                        SearchTypeFilter.FAVORITES -> item.isFavorite
+                        SearchTypeFilter.CLUTTER -> MediaRepository.isClutterItem(item)
+                    }
+                    if (!typeOk) return@filter false
+                    if (q.isEmpty()) return@filter true
+                    val dateText = localFormatter.format(Date(item.dateTakenMs)).lowercase()
+                    item.displayName.lowercase().contains(q) ||
+                        item.bucketName.lowercase().contains(q) ||
+                        item.relativePath.lowercase().contains(q) ||
+                        dateText.contains(q)
                 }
-                if (!typeOk) return@filter false
-                if (q.isEmpty()) return@filter true
-                val dateText = dateFormatter.format(Date(item.dateTakenMs)).lowercase()
-                item.displayName.lowercase().contains(q) ||
-                    item.bucketName.lowercase().contains(q) ||
-                    item.relativePath.lowercase().contains(q) ||
-                    dateText.contains(q)
             }
+        } finally {
+            isFiltering = false
         }
     }
 
@@ -125,11 +137,14 @@ fun SearchScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
         ) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { keyboardController?.hide() }),
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -152,13 +167,27 @@ fun SearchScreen(
                 items(SearchTypeFilter.entries) { filter ->
                     FilterChip(
                         selected = typeFilter == filter,
-                        onClick = { typeFilter = filter },
+                        onClick = { typeFilterName = filter.name },
                         label = { Text(filter.label) }
                     )
                 }
             }
 
+            if (query != debouncedQuery || isFiltering) {
+                androidx.compose.material3.LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 2.dp)
+                )
+            }
+
             if (matchingPeople.isNotEmpty()) {
+                Text(
+                    text = "People",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 14.dp, top = 4.dp)
+                )
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -178,7 +207,7 @@ fun SearchScreen(
                     .padding(horizontal = 14.dp, vertical = 4.dp)
             ) {
                 Text(
-                    text = "${filteredMedia.size} results",
+                    text = if (query != debouncedQuery || isFiltering) "Searching..." else "${filteredMedia.size} results",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -187,9 +216,16 @@ fun SearchScreen(
             if (filteredMedia.isEmpty()) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                     Text(
-                        text = "No matching photos or videos",
+                        text = if (matchingPeople.isNotEmpty() && query.isNotBlank()) {
+                            "No matching filenames — tap a person above to view their photos"
+                        } else if (typeFilter != SearchTypeFilter.ALL) {
+                            "No matches in ${typeFilter.label} — try switching filter to All"
+                        } else {
+                            "No matching photos or videos"
+                        },
                         style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 24.dp)
                     )
                 }
             } else {

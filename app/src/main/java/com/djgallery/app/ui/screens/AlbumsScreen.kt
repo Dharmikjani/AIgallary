@@ -5,12 +5,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -66,7 +71,7 @@ import com.djgallery.app.ui.theme.OneUiAmber
 import com.djgallery.app.ui.theme.OneUiBlue
 import com.djgallery.app.ui.theme.OneUiHeart
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AlbumsScreen(
     albums: List<AlbumSummaryRow>,
@@ -126,7 +131,9 @@ fun AlbumsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max)
                     ) {
                         SmartCollectionChip(
                             icon = Icons.Filled.Favorite,
@@ -134,7 +141,7 @@ fun AlbumsScreen(
                             title = "Favorites",
                             subtitle = "$favoritesCount items",
                             onClick = onOpenFavorites,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                         SmartCollectionChip(
                             icon = Icons.Filled.Videocam,
@@ -142,12 +149,14 @@ fun AlbumsScreen(
                             title = "Videos",
                             subtitle = "$videosCount items",
                             onClick = onOpenVideos,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max)
                     ) {
                         SmartCollectionChip(
                             icon = Icons.Filled.CleaningServices,
@@ -155,7 +164,7 @@ fun AlbumsScreen(
                             title = "Smart Cleanup",
                             subtitle = "Bursts & duplicates",
                             onClick = onOpenCleanup,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                         SmartCollectionChip(
                             icon = Icons.Filled.DeleteOutline,
@@ -163,7 +172,7 @@ fun AlbumsScreen(
                             title = "Trash",
                             subtitle = "$trashCount items",
                             onClick = onOpenTrash,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
                     SmartCollectionChip(
@@ -178,8 +187,9 @@ fun AlbumsScreen(
             }
 
             item(span = { GridItemSpan(2) }) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     AlbumSortMode.entries.forEach { mode ->
@@ -187,6 +197,23 @@ fun AlbumsScreen(
                             selected = sortMode == mode,
                             onClick = { onSortModeChange(mode) },
                             label = { Text(mode.label) }
+                        )
+                    }
+                }
+            }
+
+            if (albums.isEmpty()) {
+                item(span = { GridItemSpan(2) }) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp)
+                    ) {
+                        Text(
+                            text = "No albums found yet",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -315,7 +342,7 @@ fun AlbumDetailScreen(
                     ) {
                         Icon(
                             imageVector = if (selectionMode) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
+                            contentDescription = if (selectionMode) "Clear selection" else "Back"
                         )
                     }
                 },
@@ -370,7 +397,7 @@ fun AlbumDetailScreen(
                     },
                     onMediaLongClick = onToggleSelect,
                     onToggleDaySelection = onToggleDaySelection,
-                    contentPadding = PaddingValues(bottom = if (selectionMode) 84.dp else 16.dp),
+                    contentPadding = PaddingValues(bottom = if (selectionMode) 108.dp else 16.dp),
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -383,38 +410,68 @@ fun AlbumDetailScreen(
                     color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 24.dp, vertical = 14.dp)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
                         if (isTrashCollection) {
-                            IconButton(onClick = onRestoreSelected) {
-                                Icon(Icons.Filled.RestoreFromTrash, contentDescription = "Restore")
+                            androidx.compose.material3.TextButton(
+                                onClick = onRestoreSelected,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Filled.RestoreFromTrash, contentDescription = "Restore")
+                                    Text("Restore", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
-                            IconButton(onClick = onDeleteForeverSelected) {
-                                Icon(
-                                    Icons.Filled.DeleteForever,
-                                    contentDescription = "Delete permanently",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
+                            androidx.compose.material3.TextButton(
+                                onClick = onDeleteForeverSelected,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        Icons.Filled.DeleteForever,
+                                        contentDescription = "Delete permanently",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text("Delete", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         } else {
-                            IconButton(onClick = onCopyToAlbumSelected) {
-                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy to album")
+                            androidx.compose.material3.TextButton(
+                                onClick = onCopyToAlbumSelected,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = "Copy to album")
+                                    Text("Copy", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
-                            IconButton(onClick = onShareSelected) {
-                                Icon(Icons.Filled.Share, contentDescription = "Share")
+                            androidx.compose.material3.TextButton(
+                                onClick = onShareSelected,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Filled.Share, contentDescription = "Share")
+                                    Text("Share", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
-                            IconButton(onClick = onTrashSelected) {
-                                Icon(
-                                    Icons.Filled.DeleteOutline,
-                                    contentDescription = "Move to Trash",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
+                            androidx.compose.material3.TextButton(
+                                onClick = onTrashSelected,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        Icons.Filled.DeleteOutline,
+                                        contentDescription = "Move to Trash",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text("Trash", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }

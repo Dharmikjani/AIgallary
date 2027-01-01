@@ -17,6 +17,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -63,6 +68,7 @@ import com.djgallery.app.data.local.MediaEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.min
 
 private enum class CropAspect(val label: String, val ratio: Float?) {
@@ -84,14 +90,38 @@ fun PhotoEditorScreen(
 
     var baseBitmap by remember(media.mediaStoreId) { mutableStateOf<Bitmap?>(null) }
     var loadFailed by remember(media.mediaStoreId) { mutableStateOf(false) }
-    var rotationDeg by remember { mutableIntStateOf(0) }
-    var flipHorizontal by remember { mutableStateOf(false) }
-    var flipVertical by remember { mutableStateOf(false) }
-    var cropAspect by remember { mutableStateOf(CropAspect.FREE) }
-    var brightness by remember { mutableFloatStateOf(0f) } // -80..80
-    var contrast by remember { mutableFloatStateOf(1f) }   // 0.5..1.8
-    var saturation by remember { mutableFloatStateOf(1f) } // 0..2
+    var rotationDeg by rememberSaveable(media.mediaStoreId) { mutableIntStateOf(0) }
+    var flipHorizontal by rememberSaveable(media.mediaStoreId) { mutableStateOf(false) }
+    var flipVertical by rememberSaveable(media.mediaStoreId) { mutableStateOf(false) }
+    var cropAspectName by rememberSaveable(media.mediaStoreId) { mutableStateOf(CropAspect.FREE.name) }
+    val cropAspect = CropAspect.entries.firstOrNull { it.name == cropAspectName } ?: CropAspect.FREE
+    var brightness by rememberSaveable(media.mediaStoreId) { mutableFloatStateOf(0f) } // -80..80
+    var contrast by rememberSaveable(media.mediaStoreId) { mutableFloatStateOf(1f) }   // 0.5..1.8
+    var saturation by rememberSaveable(media.mediaStoreId) { mutableFloatStateOf(1f) } // 0..2
     var isSaving by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    var didExit by remember { mutableStateOf(false) }
+    val hasEdits = rotationDeg != 0 ||
+        flipHorizontal ||
+        flipVertical ||
+        cropAspect != CropAspect.FREE ||
+        kotlin.math.abs(brightness) > 0.5f ||
+        kotlin.math.abs(contrast - 1f) > 0.01f ||
+        kotlin.math.abs(saturation - 1f) > 0.01f
+
+    fun requestExit() {
+        if (isSaving || didExit) return
+        if (hasEdits) {
+            showDiscardDialog = true
+        } else {
+            didExit = true
+            onBack()
+        }
+    }
+
+    androidx.activity.compose.BackHandler(enabled = hasEdits || isSaving) {
+        requestExit()
+    }
 
     LaunchedEffect(media.mediaStoreId) {
         loadFailed = false
@@ -116,6 +146,15 @@ fun PhotoEditorScreen(
         previewBitmap = rendered
     }
 
+    // Clear references on dispose and let ART GC safely reclaim native bitmap memory
+    // (avoids "Canvas: trying to use a recycled bitmap" crashes during render/save races).
+    DisposableEffect(media.mediaStoreId) {
+        onDispose {
+            previewBitmap = null
+            baseBitmap = null
+        }
+    }
+
     Scaffold(
         containerColor = Color.Black,
         topBar = {
@@ -127,12 +166,36 @@ fun PhotoEditorScreen(
                     actionIconContentColor = Color.White
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(enabled = !isSaving, onClick = ::requestExit) {
                         Icon(Icons.Filled.Close, contentDescription = "Close editor")
                     }
                 },
-                title = { Text("Edit Copy") },
+                title = {
+                    Column {
+                        Text("Edit Copy")
+                        Text(
+                            text = "Saves a new copy (max 1600px)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
+                    }
+                },
                 actions = {
+                    if (hasEdits && !isSaving) {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                rotationDeg = 0
+                                flipHorizontal = false
+                                flipVertical = false
+                                cropAspectName = CropAspect.FREE.name
+                                brightness = 0f
+                                contrast = 1f
+                                saturation = 1f
+                            }
+                        ) {
+                            Text("Reset", color = Color.White)
+                        }
+                    }
                     Button(
                         enabled = !isSaving && previewBitmap != null,
                         onClick = {
@@ -142,14 +205,25 @@ fun PhotoEditorScreen(
                                 val ok = saveEditedCopy(context, media, currentPreview)
                                 isSaving = false
                                 onSaved(if (ok) "Saved copy to Pictures/DJ Gallery Edits" else "Failed to save edited copy")
-                                if (ok) onBack()
+                                if (ok && !didExit) {
+                                    didExit = true
+                                    onBack()
+                                }
                             }
                         },
                         modifier = Modifier.padding(end = 8.dp)
                     ) {
-                        Icon(Icons.Filled.Save, contentDescription = null)
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                                modifier = Modifier.width(16.dp).height(16.dp)
+                            )
+                        } else {
+                            Icon(Icons.Filled.Save, contentDescription = null)
+                        }
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (isSaving) "Saving..." else "Save Copy")
+                        Text(if (isSaving) "Saving..." else "Save")
                     }
                 }
             )
@@ -192,22 +266,24 @@ fun PhotoEditorScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 Row(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    IconButton(onClick = { rotationDeg = (rotationDeg + 270) % 360 }) {
+                    IconButton(enabled = !isSaving, onClick = { rotationDeg = (rotationDeg + 270) % 360 }) {
                         Icon(Icons.AutoMirrored.Filled.RotateLeft, contentDescription = "Rotate left")
                     }
-                    IconButton(onClick = { rotationDeg = (rotationDeg + 90) % 360 }) {
+                    IconButton(enabled = !isSaving, onClick = { rotationDeg = (rotationDeg + 90) % 360 }) {
                         Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate right")
                     }
-                    IconButton(onClick = { flipHorizontal = !flipHorizontal }) {
+                    IconButton(enabled = !isSaving, onClick = { flipHorizontal = !flipHorizontal }) {
                         Icon(Icons.Filled.Flip, contentDescription = "Flip horizontal")
                     }
                     FilterChip(
+                        enabled = !isSaving,
                         selected = flipVertical,
                         onClick = { flipVertical = !flipVertical },
                         label = { Text("Flip V") }
@@ -216,23 +292,50 @@ fun PhotoEditorScreen(
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                 ) {
                     CropAspect.entries.forEach { aspect ->
                         FilterChip(
+                            enabled = !isSaving,
                             selected = cropAspect == aspect,
-                            onClick = { cropAspect = aspect },
+                            onClick = { cropAspectName = aspect.name },
                             label = { Text(aspect.label) }
                         )
                     }
                 }
 
-                AdjustmentRow("Brightness", brightness, -80f..80f) { brightness = it }
-                AdjustmentRow("Contrast", contrast, 0.5f..1.8f) { contrast = it }
-                AdjustmentRow("Saturation", saturation, 0f..2f) { saturation = it }
+                AdjustmentRow("Brightness", brightness, -80f..80f, valueText = String.format(Locale.US, "%+.0f", brightness), enabled = !isSaving) { brightness = it }
+                AdjustmentRow("Contrast", contrast, 0.5f..1.8f, valueText = String.format(Locale.US, "%.2f×", contrast), enabled = !isSaving) { contrast = it }
+                AdjustmentRow("Saturation", saturation, 0f..2f, valueText = String.format(Locale.US, "%.0f%%", saturation * 100f), enabled = !isSaving) { saturation = it }
                 Spacer(modifier = Modifier.height(4.dp))
             }
         }
+    }
+
+    if (showDiscardDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("Discard changes?") },
+            text = { Text("Your unsaved edits will be lost.") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        showDiscardDialog = false
+                        didExit = true
+                        onBack()
+                    }
+                ) {
+                    Text("Discard", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { showDiscardDialog = false }) {
+                    Text("Keep Editing")
+                }
+            }
+        )
     }
 }
 
@@ -241,6 +344,8 @@ private fun AdjustmentRow(
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    enabled: Boolean = true,
     onChange: (Float) -> Unit
 ) {
     Row(
@@ -250,13 +355,20 @@ private fun AdjustmentRow(
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.width(80.dp)
+            modifier = Modifier.width(76.dp)
         )
         Slider(
             value = value,
             onValueChange = onChange,
             valueRange = range,
+            enabled = enabled,
             modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = valueText,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(44.dp)
         )
     }
 }

@@ -38,11 +38,17 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -69,16 +75,32 @@ import com.djgallery.app.ui.screens.ViewerScreen
 import com.djgallery.app.ui.theme.DJGalleryTheme
 
 class MainActivity : ComponentActivity() {
+    private var openTabRequest = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        openTabRequest.value = intent?.getStringExtra(com.djgallery.app.ai.FaceScanForegroundService.EXTRA_OPEN_TAB)
         setContent {
             val viewModel: GalleryViewModel = viewModel()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
 
             DJGalleryTheme(themeMode = settings.themeMode) {
-                DJGalleryAppRoot(viewModel = viewModel)
+                DJGalleryAppRoot(
+                    viewModel = viewModel,
+                    openTabRequest = openTabRequest.value,
+                    onConsumeOpenTabRequest = { openTabRequest.value = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val tab = intent.getStringExtra(com.djgallery.app.ai.FaceScanForegroundService.EXTRA_OPEN_TAB)
+        if (!tab.isNullOrBlank()) {
+            openTabRequest.value = tab
         }
     }
 }
@@ -91,32 +113,97 @@ private enum class MainTab(val label: String) {
 }
 
 private sealed interface AppOverlayRoute {
-    data class Album(val title: String, val kind: AlbumKind) : AppOverlayRoute
-    data class Person(val personId: Long) : AppOverlayRoute
-    data class Viewer(val mediaList: List<MediaEntity>, val initialId: Long) : AppOverlayRoute
-    data class Editor(val media: MediaEntity) : AppOverlayRoute
-    data object Search : AppOverlayRoute
-    data object Cleanup : AppOverlayRoute
+    val stateKey: String
+
+    data class Album(val title: String, val kind: AlbumKind) : AppOverlayRoute {
+        override val stateKey: String get() = "album_${kind.stateKey}"
+    }
+    data class Person(val personId: Long) : AppOverlayRoute {
+        override val stateKey: String get() = "person_$personId"
+    }
+    data class Viewer(val mediaList: List<MediaEntity>, val initialId: Long) : AppOverlayRoute {
+        override val stateKey: String get() = "viewer_$initialId"
+    }
+    data class Editor(val media: MediaEntity) : AppOverlayRoute {
+        override val stateKey: String get() = "editor_${media.mediaStoreId}"
+    }
+    data object Search : AppOverlayRoute {
+        override val stateKey: String get() = "search"
+    }
+    data object Cleanup : AppOverlayRoute {
+        override val stateKey: String get() = "cleanup"
+    }
 }
 
 private sealed interface AlbumKind {
-    data class Bucket(val bucketId: Long) : AlbumKind
-    data class Together(val personIds: List<Long>) : AlbumKind
-    data object Favorites : AlbumKind
-    data object Videos : AlbumKind
-    data object NoFaces : AlbumKind
-    data object Trash : AlbumKind
+    val stateKey: String
+
+    data class Bucket(val bucketId: Long) : AlbumKind {
+        override val stateKey: String get() = "bucket_$bucketId"
+    }
+    data class Together(val personIds: List<Long>) : AlbumKind {
+        override val stateKey: String get() = "together_${personIds.sorted().joinToString("_")}"
+    }
+    data object Favorites : AlbumKind {
+        override val stateKey: String get() = "favorites"
+    }
+    data object Videos : AlbumKind {
+        override val stateKey: String get() = "videos"
+    }
+    data object NoFaces : AlbumKind {
+        override val stateKey: String get() = "nofaces"
+    }
+    data object Trash : AlbumKind {
+        override val stateKey: String get() = "trash"
+    }
 }
 
 @Composable
-private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
+private fun DJGalleryAppRoot(
+    viewModel: GalleryViewModel,
+    openTabRequest: String? = null,
+    onConsumeOpenTabRequest: () -> Unit = {}
+) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val saveableStateHolder = rememberSaveableStateHolder()
     var permissionState by remember { mutableStateOf(checkMediaAccess(context)) }
-    var activeTab by remember { mutableStateOf(MainTab.PICTURES) }
-    var universeFullscreen by remember { mutableStateOf(false) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val updated = checkMediaAccess(context)
+                permissionState = updated
+                if (updated == MediaAccessState.PARTIAL) {
+                    viewModel.syncNow()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    var activeTab by rememberSaveable { mutableStateOf(MainTab.PICTURES) }
+    var universeFullscreen by rememberSaveable { mutableStateOf(false) }
     var backStack by remember { mutableStateOf<List<AppOverlayRoute>>(emptyList()) }
-    var showSettings by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var pendingCopyItems by remember { mutableStateOf<List<MediaEntity>?>(null) }
+
+    fun popOverlay() {
+        val popped = backStack.lastOrNull() ?: return
+        backStack = backStack.dropLast(1)
+        if (backStack.none { it.stateKey == popped.stateKey }) {
+            saveableStateHolder.removeState(popped.stateKey)
+        }
+    }
+
+    LaunchedEffect(openTabRequest) {
+        if (openTabRequest == "PEOPLE") {
+            backStack.forEach { saveableStateHolder.removeState(it.stateKey) }
+            backStack = emptyList()
+            universeFullscreen = false
+            activeTab = MainTab.PEOPLE
+            onConsumeOpenTabRequest()
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
@@ -139,9 +226,9 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
         }
     }
 
-    LaunchedEffect(statusBanner) {
+    LaunchedEffect(statusBanner, similarPrompt != null) {
         val msg = statusBanner
-        if (msg != null) {
+        if (msg != null && similarPrompt == null) {
             val canUndoRemoval = pendingUndo != null && msg.startsWith("Removed")
             val canUndoMergeNow = canUndoMerge && msg.startsWith("Merged")
             val canUndo = canUndoRemoval || canUndoMergeNow
@@ -242,19 +329,31 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
         when {
             universeFullscreen -> universeFullscreen = false
             selectedMediaIds.isNotEmpty() -> viewModel.clearMediaSelection()
-            currentOverlay != null -> backStack = backStack.dropLast(1)
+            currentOverlay != null -> popOverlay()
         }
     }
 
     fun shareItems(items: List<MediaEntity>) {
         if (items.isEmpty()) return
-        val intent = viewModel.buildShareIntent(items)
-        context.startActivity(android.content.Intent.createChooser(intent, "Share via"))
+        try {
+            val intent = viewModel.buildShareIntent(items)
+            context.startActivity(android.content.Intent.createChooser(intent, "Share via"))
+        } catch (t: Throwable) {
+            viewModel.postBanner(
+                if (items.size > 100) "Too many items to share at once — try smaller groups."
+                else "No app available to share these items."
+            )
+        }
     }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = if (selectedMediaIds.isNotEmpty()) Modifier.padding(bottom = 84.dp) else Modifier
+            )
+        },
         bottomBar = {
             if (currentOverlay == null && !(activeTab == MainTab.UNIVERSE && universeFullscreen)) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
@@ -313,7 +412,9 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                 },
                 label = "overlay_transition"
             ) { overlay ->
-                when (overlay) {
+                val stateKey = overlay?.stateKey ?: "tab_${activeTab.name}"
+                saveableStateHolder.SaveableStateProvider(stateKey) {
+                    when (overlay) {
                     null -> {
                         when (activeTab) {
                             MainTab.PICTURES -> {
@@ -468,7 +569,8 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onRetryZeroFaces = viewModel::retryZeroFaces,
                                     onOpenDuplicates = { viewModel.refreshDuplicateClusterPairs() },
                                     onBulkPairAction = viewModel::bulkPairAction,
-                                    onUndoLastMerge = viewModel::undoLastMerge
+                                    onUndoLastMerge = viewModel::undoLastMerge,
+                                    onClearLastScanError = viewModel::clearLastScanError
                                 )
                             }
 
@@ -517,7 +619,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             selectedIds = selectedMediaIds,
                             onBack = {
                                 viewModel.clearMediaSelection()
-                                backStack = backStack.dropLast(1)
+                                popOverlay()
                             },
                             onMediaClick = { item ->
                                 backStack = backStack + AppOverlayRoute.Viewer(albumMedia, item.mediaStoreId)
@@ -569,7 +671,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             viewModel = viewModel,
                             onBack = {
                                 viewModel.clearMediaSelection()
-                                backStack = backStack.dropLast(1)
+                                popOverlay()
                             },
                             onMediaClick = { list, item ->
                                 backStack = backStack + AppOverlayRoute.Viewer(list, item.mediaStoreId)
@@ -587,7 +689,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             mediaList = liveList,
                             initialMediaId = overlay.initialId,
                             viewModel = viewModel,
-                            onBack = { backStack = backStack.dropLast(1) },
+                            onBack = { popOverlay() },
                             onOpenPerson = { pid ->
                                 viewModel.clearMediaSelection()
                                 backStack = backStack + AppOverlayRoute.Person(pid)
@@ -620,7 +722,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                 viewModel.postBanner(msg)
                                 viewModel.syncNow()
                             },
-                            onBack = { backStack = backStack.dropLast(1) }
+                            onBack = { popOverlay() }
                         )
                     }
 
@@ -629,7 +731,7 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                             allMedia = allMedia,
                             namedPeople = allPersons.filter { it.name != null },
                             gridColumns = settings.gridColumns,
-                            onBack = { backStack = backStack.dropLast(1) },
+                            onBack = { popOverlay() },
                             onOpenPerson = { pid ->
                                 viewModel.clearMediaSelection()
                                 backStack = backStack + AppOverlayRoute.Person(pid)
@@ -656,20 +758,26 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
                                     onCompletedWithoutIntent = viewModel::startDuplicateScan
                                 )
                             },
-                            onBack = { backStack = backStack.dropLast(1) }
+                            onBack = { popOverlay() }
                         )
                     }
+                }
                 }
             }
         }
     }
 
     pendingCopyItems?.let { itemsToCopy ->
+        val albumPathByName = remember(albums, allMedia) {
+            val firstByBucket = allMedia.associateBy { it.bucketId }
+            albums.associate { alb -> alb.bucketName to firstByBucket[alb.bucketId]?.relativePath }
+        }
         CopyToAlbumDialog(
             albumNames = albums.map { it.bucketName },
+            itemCount = itemsToCopy.size,
             onDismiss = { pendingCopyItems = null },
             onSelectAlbum = { albumName ->
-                viewModel.copyMediaToAlbum(itemsToCopy, albumName)
+                viewModel.copyMediaToAlbum(itemsToCopy, albumName, albumPathByName[albumName])
                 pendingCopyItems = null
             }
         )
@@ -707,7 +815,8 @@ private fun DJGalleryAppRoot(viewModel: GalleryViewModel) {
             onReclusterAll = viewModel::reclusterAll,
             onRescanAll = viewModel::resetAndRescanAll,
             onExportBackup = {
-                exportBackupLauncher.launch("dj_gallery_backup.json")
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
+                exportBackupLauncher.launch("dj_gallery_backup_$stamp.json")
             },
             onImportBackup = {
                 importBackupLauncher.launch(arrayOf("application/json"))
@@ -755,8 +864,8 @@ private fun checkMediaAccess(context: Context): MediaAccessState {
                 ) == PackageManager.PERMISSION_GRANTED
 
             when {
-                hasImages || hasVideo -> MediaAccessState.FULL
-                hasPartial -> MediaAccessState.PARTIAL
+                hasImages && hasVideo -> MediaAccessState.FULL
+                hasImages || hasVideo || hasPartial -> MediaAccessState.PARTIAL
                 else -> MediaAccessState.DENIED
             }
         }

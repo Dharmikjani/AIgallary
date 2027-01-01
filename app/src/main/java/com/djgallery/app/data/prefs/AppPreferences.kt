@@ -103,9 +103,9 @@ enum class ThemeMode(val label: String) {
 data class GallerySettings(
     val gridColumns: Int = 4,
     val strictness: StrictnessLevel = StrictnessLevel.BALANCED,
-    val scanSpeedMode: ScanSpeedMode = ScanSpeedMode.EXTREME,
-    val recognizerProfile: RecognizerProfile = RecognizerProfile.EXTREME_ADAFACE,
-    val enableFlipTta: Boolean = true,
+    val scanSpeedMode: ScanSpeedMode = ScanSpeedMode.BALANCED,
+    val recognizerProfile: RecognizerProfile = RecognizerProfile.FAST_MBF,
+    val enableFlipTta: Boolean = false,
     val enableSmartZoom: Boolean = false,
     val includeVideosInFaceScan: Boolean = false,
     val albumSortMode: AlbumSortMode = AlbumSortMode.NEWEST,
@@ -113,7 +113,7 @@ data class GallerySettings(
     val requireCharging: Boolean = false,
     val autoScanNewPhotos: Boolean = true,
     val hideClutterInTimeline: Boolean = false,
-    val skipClutterInFaceScan: Boolean = false,
+    val skipClutterInFaceScan: Boolean = true,
     val showHiddenPeople: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val lastScanError: String? = null
@@ -129,9 +129,9 @@ class AppPreferences(context: Context) {
         return GallerySettings(
             gridColumns = prefs.getInt(KEY_GRID_COLUMNS, 4).coerceIn(3, 5),
             strictness = StrictnessLevel.fromOrdinal(prefs.getInt(KEY_STRICTNESS, StrictnessLevel.BALANCED.ordinal)),
-            scanSpeedMode = ScanSpeedMode.fromOrdinal(prefs.getInt(KEY_SCAN_SPEED, ScanSpeedMode.EXTREME.ordinal)),
-            recognizerProfile = RecognizerProfile.fromOrdinal(prefs.getInt(KEY_RECOGNIZER_PROFILE, RecognizerProfile.EXTREME_ADAFACE.ordinal)),
-            enableFlipTta = prefs.getBoolean(KEY_ENABLE_FLIP_TTA, true),
+            scanSpeedMode = ScanSpeedMode.fromOrdinal(prefs.getInt(KEY_SCAN_SPEED, ScanSpeedMode.BALANCED.ordinal)),
+            recognizerProfile = RecognizerProfile.fromOrdinal(prefs.getInt(KEY_RECOGNIZER_PROFILE, RecognizerProfile.FAST_MBF.ordinal)),
+            enableFlipTta = prefs.getBoolean(KEY_ENABLE_FLIP_TTA, false),
             enableSmartZoom = prefs.getBoolean(KEY_ENABLE_SMART_ZOOM, false),
             includeVideosInFaceScan = prefs.getBoolean(KEY_INCLUDE_VIDEOS_SCAN, false),
             albumSortMode = AlbumSortMode.fromOrdinal(prefs.getInt(KEY_ALBUM_SORT, AlbumSortMode.NEWEST.ordinal)),
@@ -139,7 +139,7 @@ class AppPreferences(context: Context) {
             requireCharging = prefs.getBoolean(KEY_REQUIRE_CHARGING, false),
             autoScanNewPhotos = prefs.getBoolean(KEY_AUTO_SCAN, true),
             hideClutterInTimeline = prefs.getBoolean(KEY_HIDE_CLUTTER, false),
-            skipClutterInFaceScan = prefs.getBoolean(KEY_SKIP_CLUTTER_SCAN, false),
+            skipClutterInFaceScan = prefs.getBoolean(KEY_SKIP_CLUTTER_SCAN, true),
             showHiddenPeople = prefs.getBoolean(KEY_SHOW_HIDDEN, false),
             themeMode = ThemeMode.fromOrdinal(prefs.getInt(KEY_THEME_MODE, ThemeMode.DARK.ordinal)),
             lastScanError = prefs.getString(KEY_LAST_SCAN_ERROR, null)

@@ -76,7 +76,10 @@ fun SmartCleanupScreen(
 ) {
     val context = LocalContext.current
     val mediaById = remember(allMedia) { allMedia.associateBy { it.mediaStoreId } }
-    var selectedToTrash by remember(groups) {
+    val groupIdsKey = remember(groups) {
+        groups.map { g -> g.groupId to g.items.map { it.mediaStoreId } }
+    }
+    var selectedToTrash by remember(groupIdsKey) {
         // Pre-select all non-best duplicates so 1 tap cleans them safely via Android Trash dialog
         mutableStateOf(
             groups.flatMap { g ->
@@ -146,7 +149,7 @@ fun SmartCleanupScreen(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = "Best sharp shot is auto-marked KEEP.",
+                                        text = "Best sharp shot is auto-marked BEST. Trash keeps files recoverable for 30 days.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -159,6 +162,16 @@ fun SmartCleanupScreen(
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(if (groups.isEmpty()) "Scan" else "Rescan")
                                     }
+                                }
+                            }
+                            if (groups.isNotEmpty() && !isScanning) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = {
+                                        selectedToTrash = groups.flatMap { g ->
+                                            g.items.filter { it.mediaStoreId != g.recommendedKeepId }.map { it.mediaStoreId }
+                                        }.toSet()
+                                    }) { Text("Select Extras") }
+                                    OutlinedButton(onClick = { selectedToTrash = emptySet() }) { Text("Clear All") }
                                 }
                             }
                             if (isScanning) {
@@ -188,23 +201,24 @@ fun SmartCleanupScreen(
                     }
                 } else {
                     items(groups, key = { it.groupId }) { group ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.padding(12.dp)
+                        val resolvedItems = remember(group.items, mediaById) {
+                            group.items.mapNotNull { h -> mediaById[h.mediaStoreId]?.let { h to it } }
+                        }
+                        if (resolvedItems.size >= 2) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    text = "Group #${group.groupId} • ${group.items.size} similar photos",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                val resolvedItems = remember(group.items, mediaById) {
-                                    group.items.mapNotNull { h -> mediaById[h.mediaStoreId]?.let { h to it } }
-                                }
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(12.dp)
+                                ) {
+                                    Text(
+                                        text = "Group #${group.groupId} • ${resolvedItems.size} similar photos",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(resolvedItems, key = { it.first.mediaStoreId }) { (hashed, media) ->
                                         val isBest = hashed.mediaStoreId == group.recommendedKeepId
                                         val markedTrash = hashed.mediaStoreId in selectedToTrash
@@ -294,6 +308,7 @@ fun SmartCleanupScreen(
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
@@ -315,7 +330,20 @@ fun SmartCleanupScreen(
                 ) {
                     Icon(Icons.Filled.DeleteOutline, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Move ${effectiveTrashIds.size} extras to Trash")
+                    val reclaimBytes = effectiveTrashIds.sumOf { id -> mediaById[id]?.sizeBytes ?: 0L }
+                    val sizeLabel = when {
+                        reclaimBytes >= 1024L * 1024L * 1024L -> String.format(java.util.Locale.US, "%.2f GB", reclaimBytes / (1024f * 1024f * 1024f))
+                        reclaimBytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", reclaimBytes / (1024f * 1024f))
+                        reclaimBytes >= 1024L -> String.format(java.util.Locale.US, "%.0f KB", reclaimBytes / 1024f)
+                        else -> ""
+                    }
+                    val photoWord = if (effectiveTrashIds.size == 1) "photo" else "photos"
+                    val ctaText = if (sizeLabel.isNotEmpty()) {
+                        "Move ${effectiveTrashIds.size} $photoWord to Trash ($sizeLabel)"
+                    } else {
+                        "Move ${effectiveTrashIds.size} $photoWord to Trash"
+                    }
+                    Text(ctaText)
                 }
             }
         }

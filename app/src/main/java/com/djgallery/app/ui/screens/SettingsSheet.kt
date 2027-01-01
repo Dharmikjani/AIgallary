@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Palette
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -41,8 +43,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,6 +85,8 @@ fun SettingsBottomSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showRescanConfirm by remember { mutableStateOf(false) }
+    var pendingMatcherSwitch by remember { mutableStateOf<RecognizerProfile?>(null) }
     val isFastMatcher = settings.recognizerProfile == RecognizerProfile.FAST_MBF
     val isFastFinder = settings.scanSpeedMode == ScanSpeedMode.BALANCED
 
@@ -93,17 +102,32 @@ fun SettingsBottomSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Settings",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Everything runs 100% offline on your phone.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Settings",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Everything runs 100% offline on your phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                androidx.compose.material3.IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = androidx.compose.material.icons.Icons.Filled.Close,
+                        contentDescription = "Close settings"
+                    )
+                }
             }
 
             // Live summary of current scan configuration
@@ -138,7 +162,10 @@ fun SettingsBottomSheet(
                             text = profileTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(end = 8.dp)
                         )
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -226,14 +253,22 @@ fun SettingsBottomSheet(
                     badge = "Recommended",
                     subtitle = "Much faster on phones with strong everyday accuracy.",
                     selected = settings.recognizerProfile == RecognizerProfile.FAST_MBF,
-                    onClick = { onRecognizerProfileChange(RecognizerProfile.FAST_MBF) }
+                    onClick = {
+                        if (settings.recognizerProfile != RecognizerProfile.FAST_MBF) {
+                            pendingMatcherSwitch = RecognizerProfile.FAST_MBF
+                        }
+                    }
                 )
                 OptionChoiceCard(
                     title = "Max Accuracy (AdaFace)",
                     badge = "Very Slow",
                     subtitle = "Strongest for low light, blur & tough angles. Uses more battery & time.",
                     selected = settings.recognizerProfile == RecognizerProfile.EXTREME_ADAFACE,
-                    onClick = { onRecognizerProfileChange(RecognizerProfile.EXTREME_ADAFACE) }
+                    onClick = {
+                        if (settings.recognizerProfile != RecognizerProfile.EXTREME_ADAFACE) {
+                            pendingMatcherSwitch = RecognizerProfile.EXTREME_ADAFACE
+                        }
+                    }
                 )
 
                 InfoNoteBanner(
@@ -298,16 +333,26 @@ fun SettingsBottomSheet(
                         )
                     }
                 }
-                Text(
-                    text = settings.strictness.description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "Tip: Tap \"Re-group Faces\" below after changing this — no re-scan needed.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = settings.strictness.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    TextButton(
+                        onClick = {
+                            onReclusterAll()
+                            onDismiss()
+                        }
+                    ) {
+                        Text("Re-group")
+                    }
+                }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
@@ -340,6 +385,9 @@ fun SettingsBottomSheet(
                 InfoNoteBanner(
                     text = "Battery heat guard: scans at full speed up to 45°C, and automatically stops if battery temperature goes above 45°C."
                 )
+                if (!settings.lastScanError.isNullOrBlank()) {
+                    InfoNoteBanner(text = "Last scan alert: ${settings.lastScanError}")
+                }
             }
 
             // Section 4: Appearance
@@ -371,6 +419,7 @@ fun SettingsBottomSheet(
                 ActionButtonRow(
                     label = "Refresh Library",
                     hint = "Checks phone storage for newly added or deleted photos.",
+                    buttonText = "Refresh",
                     onClick = {
                         onSyncMediaStore()
                         onDismiss()
@@ -380,6 +429,7 @@ fun SettingsBottomSheet(
                     label = "Re-group Faces",
                     hint = "Re-runs clustering with current strictness. Keeps scanned faces.",
                     icon = Icons.Filled.Refresh,
+                    buttonText = "Re-group",
                     onClick = {
                         onReclusterAll()
                         onDismiss()
@@ -387,12 +437,10 @@ fun SettingsBottomSheet(
                 )
                 ActionButtonRow(
                     label = "Rescan All Photos",
-                    hint = "Starts face detection over from scratch for every photo.",
+                    hint = "Resets scan progress for all models and restarts from scratch.",
                     isWarning = true,
-                    onClick = {
-                        onRescanAll()
-                        onDismiss()
-                    }
+                    buttonText = "Rescan",
+                    onClick = { showRescanConfirm = true }
                 )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                 Row(
@@ -429,6 +477,59 @@ fun SettingsBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    pendingMatcherSwitch?.let { target ->
+        val targetName = if (target == RecognizerProfile.FAST_MBF) "Fast Matcher (w600k_mbf · v3)" else "Max Accuracy (AdaFace · v2)"
+        AlertDialog(
+            onDismissRequest = { pendingMatcherSwitch = null },
+            title = { Text("Switch face matcher?") },
+            text = {
+                Text("Switching to $targetName displays that model's separate index. Your current model's people stay safe and won't be deleted, though you may need to tap Scan if this model has pending photos.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingMatcherSwitch = null
+                        onRecognizerProfileChange(target)
+                    }
+                ) {
+                    Text("Switch")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMatcherSwitch = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRescanConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRescanConfirm = false },
+            title = { Text("Rescan all photos?") },
+            text = {
+                Text("This resets face scan progress for all models (Fast MBF & AdaFace) and restarts scanning every photo from scratch. Your existing names and manual tags are preserved when re-scanned.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRescanConfirm = false
+                        onRescanAll()
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Rescan All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRescanConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -541,7 +642,8 @@ private fun OptionChoiceCard(
                         text = title,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (!badge.isNullOrBlank()) {
                         Surface(
@@ -620,6 +722,7 @@ private fun ActionButtonRow(
     hint: String,
     icon: ImageVector? = null,
     isWarning: Boolean = false,
+    buttonText: String = if (isWarning) "Rescan" else "Run",
     onClick: () -> Unit
 ) {
     Row(
@@ -657,7 +760,7 @@ private fun ActionButtonRow(
                 Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(modifier = Modifier.width(4.dp))
             }
-            Text(if (isWarning) "Rescan" else "Run")
+            Text(buttonText)
         }
     }
 }

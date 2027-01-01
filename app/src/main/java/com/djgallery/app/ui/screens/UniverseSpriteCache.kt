@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Collections
 import kotlin.math.max
 import kotlin.math.min
@@ -36,6 +37,8 @@ class UniverseSpriteCache(
     private val onSpriteReady: () -> Unit
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var closed = false
     private val inFlightFaces = Collections.synchronizedSet(HashSet<Long>())
     private val inFlightPhotos = Collections.synchronizedSet(HashSet<Long>())
     private val failedFaces = Collections.synchronizedSet(HashSet<Long>())
@@ -50,6 +53,7 @@ class UniverseSpriteCache(
     }
 
     fun getFaceSprite(ref: FaceCropRef): ImageBitmap? {
+        if (closed) return null
         faceCache.get(ref.faceId)?.let { return it }
         if (ref.faceId in failedFaces || !inFlightFaces.add(ref.faceId)) return null
         scope.launch {
@@ -61,8 +65,14 @@ class UniverseSpriteCache(
                 }
                 val cropped = bakeCircularFace(src, ref)
                 if (cropped !== src && !src.isRecycled) src.recycle()
+                if (closed) {
+                    if (!cropped.isRecycled) cropped.recycle()
+                    return@launch
+                }
                 faceCache.put(ref.faceId, cropped.asImageBitmap())
-                onSpriteReady()
+                withContext(Dispatchers.Main.immediate) {
+                    if (!closed) onSpriteReady()
+                }
             } catch (_: Throwable) {
                 failedFaces.add(ref.faceId)
             } finally {
@@ -73,6 +83,7 @@ class UniverseSpriteCache(
     }
 
     fun getPhotoSprite(mediaId: Long, contentUri: String, isVideo: Boolean): ImageBitmap? {
+        if (closed) return null
         photoCache.get(mediaId)?.let { return it }
         if (mediaId in failedPhotos || !inFlightPhotos.add(mediaId)) return null
         scope.launch {
@@ -84,8 +95,14 @@ class UniverseSpriteCache(
                 }
                 val rounded = bakeRoundedPhoto(src, maxSide = 128)
                 if (rounded !== src && !src.isRecycled) src.recycle()
+                if (closed) {
+                    if (!rounded.isRecycled) rounded.recycle()
+                    return@launch
+                }
                 photoCache.put(mediaId, rounded.asImageBitmap())
-                onSpriteReady()
+                withContext(Dispatchers.Main.immediate) {
+                    if (!closed) onSpriteReady()
+                }
             } catch (_: Throwable) {
                 failedPhotos.add(mediaId)
             } finally {
@@ -101,7 +118,16 @@ class UniverseSpriteCache(
             val retriever = MediaMetadataRetriever()
             return try {
                 retriever.setDataSource(context, uri)
-                retriever.getFrameAtTime(videoTimestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        videoTimestampMs * 1000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        maxDim,
+                        maxDim
+                    )
+                } else {
+                    retriever.getFrameAtTime(videoTimestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
             } catch (_: Throwable) {
                 null
             } finally {
@@ -148,10 +174,11 @@ class UniverseSpriteCache(
         val cx = (ref.leftNorm + ref.rightNorm) * 0.5f * w
         val cy = (ref.topNorm + ref.bottomNorm) * 0.5f * h - boxH * 0.04f
         val half = max(boxW, boxH) * 0.92f
-        val l = (cx - half).toInt().coerceIn(0, max(0, w - 2))
-        val t = (cy - half).toInt().coerceIn(0, max(0, h - 2))
-        val r = (cx + half).toInt().coerceIn(l + 1, w)
-        val b = (cy + half).toInt().coerceIn(t + 1, h)
+        val side = min(half * 2f, min(w, h).toFloat()).coerceAtLeast(1f)
+        val l = (cx - side * 0.5f).coerceIn(0f, max(0f, w - side)).toInt()
+        val t = (cy - side * 0.5f).coerceIn(0f, max(0f, h - side)).toInt()
+        val r = (l + side.roundToInt()).coerceIn(l + 1, w)
+        val b = (t + side.roundToInt()).coerceIn(t + 1, h)
 
         val size = 76
         val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -176,6 +203,7 @@ class UniverseSpriteCache(
     }
 
     fun close() {
+        closed = true
         scope.cancel()
         faceCache.evictAll()
         photoCache.evictAll()
